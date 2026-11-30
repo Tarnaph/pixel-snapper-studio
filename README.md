@@ -1,0 +1,96 @@
+# Pixel Snapper Studio
+
+Aplicativo desktop (**GUI em `eframe`/`egui`**) e ferramenta **CLI** em Rust para super-resolução com **IA ONNX** (DirectML GPU / CPU), criação de **patterns contínuos (*seamless*)**, reconstrução em **Pixel Art / Vetorização Suave HD**, e exportação profissional com **gerenciamento de cores ICC (RGB & CMYK para gráfica)**.
+
+---
+
+## Principais Recursos
+
+### 0. Pattern (Estamparia & Texturas Sem Emenda)
+- Geração offline de padrões repetíveis nos eixos **Horizontal**, **Vertical** ou **Ambos (H + V)**.
+- Métodos: **Costura Inteligente (`SmartQuilt`)**, **Fusão Suave (`CrossBlend`)**, **Espelho (`Mirror`)**, **Tijolo (`BrickH`)**, **Meio-Passo (`HalfDropV`)** e **Só Quadrantes (`OffsetOnly`)**.
+- Equalização de iluminação, troca rápida de quadrantes `50%` e preview ao vivo lado a lado (**Tile + Mosaico Repetido**).
+
+### 1. Super-Resolução com IA (ONNX + GPU DirectML / CPU)
+- Processamento por blocos (*tiles*) configuráveis (`128`–`512 px`) com sobreposição (*overlap*) suave para eliminar costuras.
+- Descoberta automática de modelos `.onnx` na pasta `models/` (ao lado do executável ou em `%LOCALAPPDATA%\PixelSnapperStudio\models`) e download integrado de modelos curados (`ClearReality V1`, `UltraSharp V2`, `PurePhoto`, `Remacri`, `RealESRGAN`, `Upscayl Digital Art`).
+- Ajustes pós-IA em tempo real: força de mistura com o original, nitidez extra, brilho, contraste e saturação.
+
+### 2. Pixel, Foto & Vetorização Suave HD
+- **Modo Foto → Pixel Art**: quantização perceptual em **Oklab**, dithering (`Bayer 2×2 / 4×4 / 8×8`, `Floyd-Steinberg`), limpeza de ruído (*despeckle*), paletas fixas retrô ou edição livre de paleta.
+- **Modo Snapper**: detecção automática de grade para corrigir pixel art desalinhada.
+- **Dois estilos de saída**: **Pixel Quadrado** (nítido, sem limite de resolução em PNG/TIFF) ou **Curvas Suaves (HD)** (contornos bezier com suavização e simplificação RDP).
+
+### 3. Exportação, Lote (Batch) & CMYK ICC
+- Formatos suportados para entrada e saída: **PNG**, **JPEG**, **WebP** (leitura), **SVG**, **PDF vetorial** e **TIFF lossless**.
+- **Exportação TIFF CMYK (`CMYK8 LZW`, `300 DPI`)** com perfil ICC embutido (tag `34675`) via motor puro em Rust (`moxcms`):
+  - Perfis oficiais integrados: **FOGRA39 (`ISO Coated v2 300%`)** e **SWOP v2 (`CGATS001`)**, além de suporte a arquivos **`.icc` / `.icm`** personalizados com validação imediata.
+  - Conversão em **Colorimétrico Relativo + BPC** (*Black Point Compensation*) ou **Perceptual**, com achatamento de transparência na cor do papel.
+  - Leitura nativa de arquivos **TIFF CMYK** no Studio, Lote e CLI.
+- **Soft-Proofing CMYK em tempo real**: simulação na tela das cores impressas e destaque visual de áreas **Fora de Gama** (*Out-of-Gamut*).
+- **Fluxo não destrutivo**: histórico completo (`Ctrl+Z`/`Ctrl+Y`), comparação instantânea **A/B (`B`)**, visualização da **1ª Foto (`F`)**, `Ctrl+V` / `Ctrl+C`, recorte, rotação `90°`, repetição de tile (`1×1`, `2×2`, `3×3`) e processamento em **Lote**.
+
+---
+
+## Instalação (Windows)
+
+Baixe o instalador na página de [Releases](https://github.com/Tarnaph/pixel-snapper-studio/releases) (`PixelSnapperStudio-Setup-1.0.0.exe`), que instala o **Pixel Snapper Studio**, o **CLI**, `DirectML.dll` e os modelos `.onnx` configurados.
+
+---
+
+## Compilando do Código-Fonte
+
+Requer [Rust](https://www.rust-lang.org/) (`cargo` 1.85+).
+
+```powershell
+git clone https://github.com/Tarnaph/pixel-snapper-studio.git
+cd pixel-snapper-studio
+cargo build --release
+```
+
+Binários gerados em `target/release/`:
+- `spritefusion-pixel-snapper-studio.exe` (Interface Desktop)
+- `spritefusion-pixel-snapper.exe` (CLI)
+
+Para rodar os testes automatizados:
+
+```powershell
+cargo test
+```
+
+---
+
+## Uso pelo Terminal (CLI)
+
+```text
+spritefusion-pixel-snapper <ENTRADA> <SAÍDA> [CORES] [OPÇÕES]
+```
+
+`<ENTRADA>` e `<SAÍDA>` aceitam arquivo único ou diretórios inteiros para processamento em lote.
+
+### Exemplo: IA 4x + Reconstrução Pixel/Foto + Exportação TIFF CMYK (FOGRA39)
+
+```powershell
+spritefusion-pixel-snapper.exe `
+  "C:\caminho\entrada" `
+  "C:\caminho\saida_cmyk" `
+  --ai-upscale 4x-ClearRealityV1-fp32-opset17.onnx `
+  --ai-tile 192 --ai-overlap 24 --ai-strength 1.0 --ai-sharpen 1.0 `
+  --photo --size 3684 --all-colors --dither none `
+  --sharpness 0.40 --smooth 0.20 --contrast 1.00 --saturation 1.00 --despeckle 0 `
+  --svg-style squares --format tif --scale 1 `
+  --cmyk --cmyk-profile fogra39 --cmyk-intent relative
+```
+
+Consulte todas as flags disponíveis com:
+
+```powershell
+spritefusion-pixel-snapper.exe --help
+spritefusion-pixel-snapper.exe --list-models
+```
+
+---
+
+## Licença
+
+MIT License — veja o arquivo [LICENSE](LICENSE).

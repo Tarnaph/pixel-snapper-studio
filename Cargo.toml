@@ -1,0 +1,45 @@
+[package]
+name = "spritefusion-pixel-snapper"
+version = "1.0.0"
+edition = "2021"
+description = "Desktop Studio & CLI for pixel snapping, ONNX AI super-resolution, seamless pattern tiling, smooth vectorization, TIFF & ICC CMYK print export."
+license = "MIT"
+repository = "https://github.com/Tarnaph/pixel-snapper-studio"
+homepage = "https://github.com/Tarnaph/pixel-snapper-studio"
+readme = "README.md"
+keywords = ["pixel-art", "image-processing", "cli", "wasm", "gamedev"]
+categories = ["command-line-utilities", "multimedia::images"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "spritefusion-pixel-snapper"
+path = "src/main.rs"
+
+[[bin]]
+name = "spritefusion-pixel-snapper-studio"
+path = "src/bin/studio.rs"
+
+[dependencies]
+image = { version = "0.24", default-features = false, features = ["png", "jpeg", "webp", "tiff"] }
+rand = { version = "0.8", features = ["small_rng"] }
+rand_distr = "0.4"
+rand_chacha = "0.3"
+tiny-skia = "0.11"
+moxcms = { version = "0.9", features = ["options", "lut"] }
+tiff = "0.9"
+
+# Native CLI and Studio GUI dependencies
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+arboard = "3"
+rayon = "1.10"
+eframe = "0.29"
+rfd = "0.15"
+ort = { version = "2.0.0-rc.15", features = ["directml"] }
+ndarray = "0.17"
+
+# WASM-specific dependencies
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+getrandom = { version = "0.2", features = ["js"] }
