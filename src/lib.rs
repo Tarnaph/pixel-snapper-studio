@@ -1,6 +1,7 @@
 pub mod cmyk;
 pub mod pattern;
 pub mod photo;
+pub mod recolor;
 pub mod svg;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod upscale_ai;

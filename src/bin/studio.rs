@@ -14,6 +14,9 @@ use spritefusion_pixel_snapper::pattern::{
 use spritefusion_pixel_snapper::photo::{
     despeckle_image, process_photo, upscale_nearest, DitherMode, PhotoOptions,
 };
+use spritefusion_pixel_snapper::recolor::{
+    apply_recolor_rgba, extract_recolor_groups, RecolorGroup, RecolorParams,
+};
 use spritefusion_pixel_snapper::svg::{
     count_vector_nodes, image_to_pdf, image_to_svg, render_smooth_vector_png_with_options,
     SvgOptions, SvgStyle,
@@ -30,6 +33,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
+
+mod sanzo_wada;
+use sanzo_wada::{expand_sanzo_wada_palette, SANZO_WADA_ALL_HEX, SANZO_WADA_COMBOS};
 
 mod ui_theme {
     use eframe::egui::{self, Color32, FontId, TextStyle};
@@ -170,6 +176,7 @@ const PRESET_PALETTES: &[(&str, &str)] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StudioTab {
     Pattern,
+    Recolor,
     Ai,
     Pixel,
     Export,
@@ -371,6 +378,7 @@ impl AbVisualCache {
             StudioTab::Pattern => {
                 self.pattern_tile_tex.is_some() || self.pattern_mosaic_tex.is_some()
             }
+            StudioTab::Recolor => self.raw_tex.is_some(),
             StudioTab::Ai => self.ai_tex.is_some() || self.raw_tex.is_some(),
             StudioTab::Pixel | StudioTab::Export => self.result_tex.is_some(),
         }
@@ -582,6 +590,7 @@ struct PersistedSettings {
     export_tile_repeat: ExportTileRepeat,
     color_space_mode: ColorSpaceMode,
     cmyk_options: CmykOptions,
+    preview_full_res: bool,
 }
 
 impl Default for PersistedSettings {
@@ -599,6 +608,7 @@ impl Default for PersistedSettings {
             export_tile_repeat: ExportTileRepeat::Single1x1,
             color_space_mode: ColorSpaceMode::Rgb,
             cmyk_options: CmykOptions::default(),
+            preview_full_res: true,
         }
     }
 }
@@ -616,6 +626,7 @@ fn load_studio_settings() -> PersistedSettings {
             "active_tab" => {
                 cfg.active_tab = match val.trim() {
                     "pattern" => StudioTab::Pattern,
+                    "recolor" => StudioTab::Recolor,
                     "ai" => StudioTab::Ai,
                     "export" => StudioTab::Export,
                     _ => StudioTab::Pixel,
@@ -691,6 +702,9 @@ fn load_studio_settings() -> PersistedSettings {
             "cmyk_bpc" => {
                 cfg.cmyk_options.black_point_compensation = val.trim() != "0";
             }
+            "preview_full_res" => {
+                cfg.preview_full_res = val.trim() != "0";
+            }
             "cmyk_paper" => {
                 if let Ok(cols) = parse_palette_hex(val.trim()) {
                     if let Some(&c) = cols.first() {
@@ -725,6 +739,7 @@ fn save_studio_settings(app: &StudioApp) {
         "active_tab={}",
         match app.active_tab {
             StudioTab::Pattern => "pattern",
+            StudioTab::Recolor => "recolor",
             StudioTab::Ai => "ai",
             StudioTab::Pixel => "pixel",
             StudioTab::Export => "export",
@@ -789,6 +804,10 @@ fn save_studio_settings(app: &StudioApp) {
     lines.push(format!(
         "cmyk_bpc={}",
         if app.cmyk_options.black_point_compensation { "1" } else { "0" }
+    ));
+    lines.push(format!(
+        "preview_full_res={}",
+        if app.preview_full_res { "1" } else { "0" }
     ));
     lines.push(format!(
         "cmyk_paper={:02x}{:02x}{:02x}",
@@ -1132,6 +1151,7 @@ struct StudioApp {
     export_history: Vec<ExportHistoryItem>,
 
     view_mode: ViewMode,
+    preview_full_res: bool,
     zoom: f32,
     pan: Vec2,
     split_ratio: f32,
@@ -1153,6 +1173,19 @@ struct StudioApp {
     raw_original: Option<Arc<DynamicImage>>,
     raw_original_preview: Option<Arc<RgbaImage>>,
     raw_original_tex: Option<TextureHandle>,
+
+    // 1. Recolor (HD color replacement) state
+    recolor: RecolorParams,
+    recolor_k: usize,
+    recolor_eyedropper: bool,
+    recolor_sanzo_filter: u8,
+    recolor_sanzo_search: String,
+    recolor_sanzo_rotation: usize,
+    recolor_active_sanzo_id: Option<u16>,
+    recolor_full_dirty: bool,
+    pre_recolor_full: Option<Arc<DynamicImage>>,
+    recolor_base_preview: Option<Arc<RgbaImage>>,
+    recolor_base_tex: Option<TextureHandle>,
 
     // 0. Pattern builder state
     pattern: PatternParams,
@@ -1238,6 +1271,11 @@ struct StudioApp {
     pixel_source_tex: Option<TextureHandle>,
     latest_grid_dims: Option<(u32, u32)>,
     latest_palette: Vec<[u8; 3]>,
+    sanzo_wada_filter_count: u8,
+    sanzo_wada_search: String,
+    sanzo_wada_tones_per_color: u8,
+    sanzo_wada_include_neutrals: bool,
+    sanzo_wada_active_id: Option<u16>,
     latest_vector_nodes: Option<usize>,
     result_preview_rgba: Option<Arc<RgbaImage>>,
     result_texture: Option<TextureHandle>,
@@ -1349,6 +1387,7 @@ impl StudioApp {
             export_history: Vec::new(),
 
             view_mode: ViewMode::SplitCompare,
+            preview_full_res: saved.preview_full_res,
             zoom: 1.0,
             pan: Vec2::ZERO,
             split_ratio: 0.5,
@@ -1369,6 +1408,18 @@ impl StudioApp {
             raw_original: None,
             raw_original_preview: None,
             raw_original_tex: None,
+
+            recolor: RecolorParams::default(),
+            recolor_k: 6,
+            recolor_eyedropper: false,
+            recolor_sanzo_filter: 0,
+            recolor_sanzo_search: String::new(),
+            recolor_sanzo_rotation: 0,
+            recolor_active_sanzo_id: None,
+            recolor_full_dirty: false,
+            pre_recolor_full: None,
+            recolor_base_preview: None,
+            recolor_base_tex: None,
 
             pattern: PatternParams::default(),
             pattern_enabled: false,
@@ -1449,6 +1500,11 @@ impl StudioApp {
             pixel_source_tex: None,
             latest_grid_dims: None,
             latest_palette: Vec::new(),
+            sanzo_wada_filter_count: 0,
+            sanzo_wada_search: String::new(),
+            sanzo_wada_tones_per_color: 5,
+            sanzo_wada_include_neutrals: true,
+            sanzo_wada_active_id: None,
             latest_vector_nodes: None,
             result_preview_rgba: None,
             result_texture: None,
@@ -1558,7 +1614,7 @@ impl StudioApp {
                     self.ai_passes = ver.passes;
                     self.ai_last_info = Some(ver.info);
                     self.current_ai_version_id = Some(id);
-                    self.refresh_ai_preview_texture(ctx);
+                    self.rebuild_ai_preview_from_full(ctx);
                 } else {
                     self.clear_ai_state(ctx);
                 }
@@ -1731,9 +1787,12 @@ impl StudioApp {
         ));
 
         let (cols, rows) = self.pattern_mosaic_grid.resolve(self.pattern.axis);
-        let tile_small = resize_max_side(&tile_rgba_img, 480, FilterType::Triangle);
+        let tile_cap = if self.preview_full_res { 1024 } else { 480 };
+        let mosaic_cap = if self.preview_full_res { 2560 } else { 1100 };
+        let filter = self.preview_filter();
+        let tile_small = resize_max_side(&tile_rgba_img, tile_cap, filter);
         let mosaic_full = tile_rgba(&tile_small, cols, rows);
-        let mosaic_prev = resize_max_side(&mosaic_full, 1100, FilterType::Triangle);
+        let mosaic_prev = resize_max_side(&mosaic_full, mosaic_cap, filter);
         self.pattern_mosaic_tex = Some(ctx.load_texture(
             "pattern_mosaic_tex",
             rgba_to_color_image(&mosaic_prev),
@@ -1806,12 +1865,71 @@ impl StudioApp {
         }
     }
 
+    fn preview_max_side(&self, fast_cap: u32) -> u32 {
+        if self.preview_full_res {
+            4096
+        } else {
+            fast_cap
+        }
+    }
+
+    fn preview_filter(&self) -> FilterType {
+        if self.preview_full_res {
+            FilterType::CatmullRom
+        } else {
+            FilterType::Triangle
+        }
+    }
+
+    fn rebuild_ai_preview_from_full(&mut self, ctx: &egui::Context) {
+        let (Some(ai_full), Some(orig_src)) = (&self.ai_raw_full, &self.raw_original) else {
+            return;
+        };
+        let cap = self.preview_max_side(1200);
+        let filter = self.preview_filter();
+        let ai_prev = resize_max_side(ai_full, cap, filter);
+        let base_prev = image::imageops::resize(
+            &orig_src.to_rgba8(),
+            ai_prev.width().max(1),
+            ai_prev.height().max(1),
+            FilterType::CatmullRom,
+        );
+        self.ai_raw_preview = Some(Arc::new(ai_prev));
+        self.ai_base_preview = Some(Arc::new(base_prev));
+        self.refresh_ai_preview_texture(ctx);
+    }
+
+    fn rebuild_preview_textures(&mut self, ctx: &egui::Context) {
+        self.soft_proof_slots.clear();
+        if let Some(loaded) = &self.raw_loaded {
+            let loaded_prev = resize_max_side(
+                &loaded.to_rgba8(),
+                self.preview_max_side(1024),
+                self.preview_filter(),
+            );
+            self.raw_loaded_tex = Some(ctx.load_texture(
+                "raw_loaded_tex",
+                rgba_to_color_image(&loaded_prev),
+                TextureOptions::LINEAR,
+            ));
+            self.raw_loaded_preview = Some(Arc::new(loaded_prev));
+        }
+        self.rebuild_prepared_source(ctx, false);
+        if self.ai_raw_full.is_some() {
+            self.rebuild_ai_preview_from_full(ctx);
+        }
+    }
+
     fn rebuild_prepared_source(&mut self, ctx: &egui::Context, invalidate_ai: bool) {
         let Some(rotated) = self.rotated_loaded_image() else {
             return;
         };
 
-        let uncropped_prev = resize_max_side(&rotated.to_rgba8(), 1024, FilterType::Triangle);
+        let filter = self.preview_filter();
+        let main_cap = self.preview_max_side(1024);
+        let pat_cap = if self.preview_full_res { 2048 } else { 768 };
+
+        let uncropped_prev = resize_max_side(&rotated.to_rgba8(), main_cap, filter);
         self.crop_uncropped_tex = Some(ctx.load_texture(
             "crop_uncropped_tex",
             rgba_to_color_image(&uncropped_prev),
@@ -1822,24 +1940,49 @@ impl StudioApp {
             return;
         };
         self.pattern_base_dims = Some(pre_pattern.dimensions());
-        let pat_prev = resize_max_side(&pre_pattern.to_rgba8(), 768, FilterType::Triangle);
+        let pat_prev = resize_max_side(&pre_pattern.to_rgba8(), pat_cap, filter);
         self.pattern_base_preview = Some(Arc::new(pat_prev));
         self.refresh_pattern_preview_textures(ctx);
 
-        let prepared = if self.pattern_enabled && self.pattern.axis != PatternAxis::Off {
+        let pre_recolor = if self.pattern_enabled && self.pattern.axis != PatternAxis::Off {
             apply_pattern(&pre_pattern, &self.pattern)
         } else {
             pre_pattern
         };
 
-        let (w, h) = prepared.dimensions();
-        let preview_rgba = resize_max_side(&prepared.to_rgba8(), 1024, FilterType::Triangle);
+        let (w, h) = pre_recolor.dimensions();
+        let base_preview_rgba = resize_max_side(&pre_recolor.to_rgba8(), main_cap, filter);
+        let base_tex = ctx.load_texture(
+            "recolor_base_tex",
+            rgba_to_color_image(&base_preview_rgba),
+            TextureOptions::LINEAR,
+        );
+
+        if self.recolor.groups.is_empty() {
+            self.recolor.groups = extract_recolor_groups(&base_preview_rgba, self.recolor_k);
+        }
+
+        let preview_rgba = if self.recolor.has_active_changes() {
+            apply_recolor_rgba(&base_preview_rgba, &self.recolor)
+        } else {
+            base_preview_rgba.clone()
+        };
         let orig_tex = ctx.load_texture(
             "raw_original_tex",
             rgba_to_color_image(&preview_rgba),
             TextureOptions::LINEAR,
         );
 
+        let prepared = if self.recolor.has_active_changes() {
+            DynamicImage::ImageRgba8(apply_recolor_rgba(&pre_recolor.to_rgba8(), &self.recolor))
+        } else {
+            pre_recolor.clone()
+        };
+
+        self.pre_recolor_full = Some(Arc::new(pre_recolor));
+        self.recolor_base_preview = Some(Arc::new(base_preview_rgba));
+        self.recolor_base_tex = Some(base_tex);
+        self.recolor_full_dirty = false;
         self.raw_original = Some(Arc::new(prepared));
         self.raw_original_preview = Some(Arc::new(preview_rgba));
         self.raw_original_tex = Some(orig_tex);
@@ -1857,6 +2000,97 @@ impl StudioApp {
                 w,
                 h
             );
+        }
+    }
+
+    fn refresh_recolor_preview(&mut self, ctx: &egui::Context) {
+        let Some(base_prev) = &self.recolor_base_preview else {
+            return;
+        };
+        let preview_rgba = if self.recolor.has_active_changes() {
+            apply_recolor_rgba(base_prev, &self.recolor)
+        } else {
+            (**base_prev).clone()
+        };
+        let orig_tex = ctx.load_texture(
+            "raw_original_tex",
+            rgba_to_color_image(&preview_rgba),
+            TextureOptions::LINEAR,
+        );
+        self.raw_original_preview = Some(Arc::new(preview_rgba));
+        self.raw_original_tex = Some(orig_tex);
+        self.recolor_full_dirty = true;
+        self.soft_proof_slots.clear();
+        self.refresh_pixel_source(ctx);
+    }
+
+    fn sync_recolor_full(&mut self) {
+        if !self.recolor_full_dirty {
+            return;
+        }
+        if let Some(pre) = &self.pre_recolor_full {
+            let full = if self.recolor.has_active_changes() {
+                DynamicImage::ImageRgba8(apply_recolor_rgba(&pre.to_rgba8(), &self.recolor))
+            } else {
+                (**pre).clone()
+            };
+            self.raw_original = Some(Arc::new(full));
+        }
+        self.recolor_full_dirty = false;
+    }
+
+    fn save_recolor_image(&mut self) {
+        self.sync_recolor_full();
+        let Some(img) = self.raw_original.clone() else {
+            return;
+        };
+        let stem = self
+            .source_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("imagem");
+        let default_name = format!("{}_recolor.png", stem);
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PNG Image", &["png"])
+            .add_filter("JPEG Image", &["jpg", "jpeg"])
+            .add_filter("TIFF Image (CMYK/RGB)", &["tif", "tiff"])
+            .set_file_name(&default_name)
+            .save_file()
+        {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("png")
+                .to_ascii_lowercase();
+            let save_res = if ext == "tif" || ext == "tiff" {
+                save_tiff_with_color_space(&img, &path, self.color_space_mode, &self.cmyk_options)
+            } else if ext == "jpg" || ext == "jpeg" {
+                let rgb = img.to_rgb8();
+                std::fs::File::create(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut f| {
+                        let mut enc = JpegEncoder::new_with_quality(&mut f, self.jpeg_quality);
+                        enc.encode_image(&DynamicImage::ImageRgb8(rgb))
+                            .map_err(|e| e.to_string())
+                    })
+            } else {
+                img.to_rgba8().save(&path).map_err(|e| e.to_string())
+            };
+            match save_res {
+                Ok(()) => {
+                    let (w, h) = img.dimensions();
+                    self.status_message = format!(
+                        "Recoloração salva: {} ({}×{} px)",
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("arquivo"),
+                        w,
+                        h
+                    );
+                }
+                Err(e) => {
+                    self.error_message = Some(format!("Erro ao salvar imagem recolorida: {}", e));
+                }
+            }
         }
     }
 
@@ -1879,7 +2113,11 @@ impl StudioApp {
             }
         }
         self.source_path = path.or_else(|| Some(PathBuf::from(format!("{}.png", display_label))));
-        let loaded_prev = resize_max_side(&img.to_rgba8(), 1024, FilterType::Triangle);
+        let loaded_prev = resize_max_side(
+            &img.to_rgba8(),
+            self.preview_max_side(1024),
+            self.preview_filter(),
+        );
         self.raw_loaded_tex = Some(ctx.load_texture(
             "raw_loaded_tex",
             rgba_to_color_image(&loaded_prev),
@@ -1894,6 +2132,11 @@ impl StudioApp {
         self.crop_draft = [0.0, 0.0, 1.0, 1.0];
         self.pattern = PatternParams::default();
         self.pattern_enabled = false;
+        self.recolor = RecolorParams::default();
+        self.recolor_eyedropper = false;
+        self.recolor_sanzo_rotation = 0;
+        self.recolor_active_sanzo_id = None;
+        self.recolor_full_dirty = false;
         self.ai_versions.clear();
         self.current_ai_version_id = None;
         self.ab_showing_before = false;
@@ -2017,8 +2260,11 @@ impl StudioApp {
     }
 
     fn copy_result_to_clipboard(&mut self) {
+        self.sync_recolor_full();
         let rgba_opt: Option<RgbaImage> = match self.active_tab {
-            StudioTab::Pattern => self.raw_original.as_ref().map(|img| img.to_rgba8()),
+            StudioTab::Pattern | StudioTab::Recolor => {
+                self.raw_original.as_ref().map(|img| img.to_rgba8())
+            }
             StudioTab::Ai => self.current_ai_render_source().or_else(|| self.raw_original.clone().map(RenderSource::Ready)).map(|src| {
                 let mut cache = None;
                 src.resolve(&mut cache).to_rgba8()
@@ -2209,6 +2455,7 @@ impl StudioApp {
         if self.ai_in_progress {
             return;
         }
+        self.sync_recolor_full();
         let Some(orig_src) = self.raw_original.clone() else {
             return;
         };
@@ -2244,6 +2491,8 @@ impl StudioApp {
             .to_string();
         let tx = self.ai_tx.clone();
         let ctx_clone = ctx.clone();
+        let ai_preview_cap = self.preview_max_side(1200);
+        let ai_preview_filter = self.preview_filter();
 
         std::thread::spawn(move || {
             let msg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2284,8 +2533,7 @@ impl StudioApp {
                             }
                             effective_scale = req_scale;
                         }
-                        let preview_cap = 1200u32;
-                        let ai_prev = resize_max_side(&ai_rgba, preview_cap, FilterType::Triangle);
+                        let ai_prev = resize_max_side(&ai_rgba, ai_preview_cap, ai_preview_filter);
                         let base_prev = image::imageops::resize(
                             &orig_src.to_rgba8(),
                             ai_prev.width().max(1),
@@ -2810,6 +3058,8 @@ impl StudioApp {
             self.active_tab = StudioTab::Export;
         } else if esc_sc && self.crop_mode {
             self.crop_mode = false;
+        } else if esc_sc && self.recolor_eyedropper {
+            self.recolor_eyedropper = false;
         }
     }
 
@@ -2817,6 +3067,7 @@ impl StudioApp {
         if self.export_in_progress.is_some() {
             return;
         }
+        self.sync_recolor_full();
 
         let source = match kind {
             ExportKind::AiPng | ExportKind::AiTiff | ExportKind::AiJpg => {
@@ -3178,8 +3429,8 @@ impl eframe::App for StudioApp {
             .min_width(330.0)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
-                // 4-section tab bar
-                ui.columns(4, |cols| {
+                // 5-section tab bar
+                ui.columns(5, |cols| {
                     let tab_btn = |ui: &mut egui::Ui,
                                    active: bool,
                                    label: &str,
@@ -3197,7 +3448,7 @@ impl eframe::App for StudioApp {
                         };
                         ui.add_sized(
                             [ui.available_width(), 32.0],
-                            egui::Button::new(egui::RichText::new(label).strong().color(text_color))
+                            egui::Button::new(egui::RichText::new(label).strong().small().color(text_color))
                                 .fill(fill)
                                 .rounding(6.0),
                         )
@@ -3205,9 +3456,9 @@ impl eframe::App for StudioApp {
                     };
 
                     let pat_label = if self.pattern_enabled && self.pattern.axis != PatternAxis::Off {
-                        "0. Pattern *"
+                        "Pattern*"
                     } else {
-                        "0. Pattern"
+                        "Pattern"
                     };
                     if tab_btn(
                         &mut cols[0],
@@ -3215,30 +3466,50 @@ impl eframe::App for StudioApp {
                         pat_label,
                         ui_theme::ACCENT_TEAL,
                     ) {
+                        self.recolor_eyedropper = false;
                         self.active_tab = StudioTab::Pattern;
                     }
+                    let rec_label = if self.recolor.has_active_changes() {
+                        "Cores*"
+                    } else {
+                        "Cores"
+                    };
                     if tab_btn(
                         &mut cols[1],
-                        self.active_tab == StudioTab::Ai,
-                        "1. IA (HD)",
-                        ui_theme::ACCENT_BLUE,
+                        self.active_tab == StudioTab::Recolor,
+                        rec_label,
+                        ui_theme::ACCENT_AMBER,
                     ) {
-                        self.active_tab = StudioTab::Ai;
+                        self.active_tab = StudioTab::Recolor;
                     }
                     if tab_btn(
                         &mut cols[2],
-                        self.active_tab == StudioTab::Pixel,
-                        "2. Pixel",
-                        ui_theme::ACCENT_PURPLE,
+                        self.active_tab == StudioTab::Ai,
+                        "IA (HD)",
+                        ui_theme::ACCENT_BLUE,
                     ) {
-                        self.active_tab = StudioTab::Pixel;
+                        self.recolor_eyedropper = false;
+                        self.sync_recolor_full();
+                        self.active_tab = StudioTab::Ai;
                     }
                     if tab_btn(
                         &mut cols[3],
+                        self.active_tab == StudioTab::Pixel,
+                        "Pixel",
+                        ui_theme::ACCENT_PURPLE,
+                    ) {
+                        self.recolor_eyedropper = false;
+                        self.sync_recolor_full();
+                        self.active_tab = StudioTab::Pixel;
+                    }
+                    if tab_btn(
+                        &mut cols[4],
                         self.active_tab == StudioTab::Export,
-                        "3. Export",
+                        "Export",
                         ui_theme::ACCENT_GREEN,
                     ) {
+                        self.recolor_eyedropper = false;
+                        self.sync_recolor_full();
                         self.active_tab = StudioTab::Export;
                     }
                 });
@@ -3247,6 +3518,7 @@ impl eframe::App for StudioApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     match self.active_tab {
                         StudioTab::Pattern => self.render_pattern_tab(ui, ctx),
+                        StudioTab::Recolor => self.render_recolor_tab(ui, ctx),
                         StudioTab::Ai => self.render_ai_tab(ui, ctx),
                         StudioTab::Pixel => self.render_pixel_tab(ui, ctx),
                         StudioTab::Export => self.render_export_tab(ui, ctx),
@@ -3346,6 +3618,27 @@ impl eframe::App for StudioApp {
                                     );
                                 }
                             }
+                        }
+
+                        ui.separator();
+                        let hd_btn = if self.preview_full_res {
+                            egui::Button::new(egui::RichText::new("HD 1:1 (ON)").color(Color32::WHITE))
+                                .fill(ui_theme::ACCENT_TEAL)
+                        } else {
+                            egui::Button::new("Preview Rápido")
+                        };
+                        if ui
+                            .add(hd_btn)
+                            .on_hover_text(if self.preview_full_res {
+                                "Visualizador em Qualidade Real (até 4096 px, filtro CatmullRom). Clique para voltar ao Preview Rápido (1024 px)."
+                            } else {
+                                "Visualizador reduzido (1024 px) para máxima velocidade. Clique para ativar Qualidade Real (até 4096 px)."
+                            })
+                            .clicked()
+                        {
+                            self.preview_full_res = !self.preview_full_res;
+                            self.rebuild_preview_textures(ctx);
+                            save_studio_settings(self);
                         }
 
                         ui.separator();
@@ -3471,6 +3764,67 @@ impl eframe::App for StudioApp {
                     self.record_history_step(Some("Recorte limpo".to_string()));
                 } else if cancel_crop {
                     self.crop_mode = false;
+                }
+                self.render_history_window(ctx);
+                return;
+            }
+
+            if self.active_tab == StudioTab::Recolor && self.recolor_eyedropper {
+                egui::Frame::none()
+                    .fill(ui_theme::ACCENT_AMBER)
+                    .rounding(ui_theme::RADIUS_SM)
+                    .inner_margin(egui::Margin::symmetric(ui_theme::SPACE_MD, ui_theme::SPACE_XS))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                Color32::WHITE,
+                                egui::RichText::new("CONTA-GOTAS ATIVO — Clique em qualquer cor da imagem original para adicioná-la aos grupos de troca")
+                                    .strong(),
+                            );
+                            if ui.small_button("Cancelar (Esc)").clicked() {
+                                self.recolor_eyedropper = false;
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
+                let pane_size = ui.available_size();
+                if let (Some(tex), Some(base_img)) = (&self.recolor_base_tex, &self.recolor_base_preview) {
+                    let (rect, response) = ui.allocate_exact_size(pane_size, egui::Sense::click());
+                    let img_rect = fitted_image_rect(rect, tex.size_vec2(), self.zoom, self.pan);
+                    let painter = ui.painter().with_clip_rect(rect);
+                    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                    painter.image(tex.id(), img_rect, uv, Color32::WHITE);
+                    if response.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                    }
+                    if response.clicked() {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            if img_rect.contains(pos) {
+                                let nx = ((pos.x - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.0, 0.9999);
+                                let ny = ((pos.y - img_rect.top()) / img_rect.height().max(1.0)).clamp(0.0, 0.9999);
+                                let (bw, bh) = base_img.dimensions();
+                                let px = (nx * bw as f32) as u32;
+                                let py = (ny * bh as f32) as u32;
+                                let p = base_img.get_pixel(px.min(bw.saturating_sub(1)), py.min(bh.saturating_sub(1)));
+                                let rgb = [p[0], p[1], p[2]];
+                                self.recolor.groups.insert(
+                                    0,
+                                    RecolorGroup {
+                                        src: rgb,
+                                        dst: rgb,
+                                        locked: false,
+                                        area_pct: 0.0,
+                                        manual: true,
+                                    },
+                                );
+                                self.recolor_eyedropper = false;
+                                self.status_message = format!(
+                                    "Cor adicionada pelo conta-gotas: #{:02x}{:02x}{:02x}",
+                                    rgb[0], rgb[1], rgb[2]
+                                );
+                            }
+                        }
+                    }
                 }
                 self.render_history_window(ctx);
                 return;
@@ -3663,6 +4017,11 @@ impl eframe::App for StudioApp {
                 };
                 if self.soft_proof_enabled && !space_peek_before {
                     let (left_src, right_src) = match self.active_tab {
+                        StudioTab::Recolor => {
+                            let l = self.recolor_base_preview.clone().or_else(|| self.raw_original_preview.clone());
+                            let r = self.raw_original_preview.clone().or_else(|| l.clone());
+                            (l, r)
+                        }
                         StudioTab::Pattern | StudioTab::Ai => {
                             let l = ab_cache
                                 .and_then(|c| c.raw_rgba.clone())
@@ -3702,6 +4061,21 @@ impl eframe::App for StudioApp {
 
                 let (raw_left_tex, raw_right_tex, left_label_base, right_label_base) =
                     match self.active_tab {
+                    StudioTab::Recolor => {
+                        let before_tex = self.recolor_base_tex.as_ref().or(self.raw_original_tex.as_ref());
+                        let after_tex = self.raw_original_tex.as_ref().or(before_tex);
+                        let right_text = if self.recolor.has_active_changes() {
+                            format!("Recolorida (HD){}", fmt_dims(orig_dims))
+                        } else {
+                            format!("Sem alteração{}", fmt_dims(orig_dims))
+                        };
+                        (
+                            before_tex,
+                            after_tex,
+                            format!("Original{}", fmt_dims(orig_dims)),
+                            right_text,
+                        )
+                    }
                     StudioTab::Pattern | StudioTab::Ai => {
                         let base_tex = ab_cache
                             .and_then(|c| c.raw_tex.as_ref())
@@ -4434,6 +4808,304 @@ impl StudioApp {
                 self.record_history_step(Some("Pattern desligado".to_string()));
             }
         });
+    }
+
+    fn render_recolor_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Cores — Recolorir Arte (HD)");
+        ui.label(
+            egui::RichText::new(
+                "Substitui as cores principais mantendo 100% das texturas, sombras, aquarela e resolução original.",
+            )
+            .small()
+            .color(ui_theme::TEXT_MUTED),
+        );
+
+        if self.recolor_base_preview.is_none() {
+            ui.add_space(10.0);
+            ui.label("Abra uma imagem primeiro para detectar e trocar as cores.");
+            return;
+        }
+
+        let mut changed = false;
+
+        ui.add_space(6.0);
+        ui_theme::card_frame().show(ui, |ui| {
+            changed |= ui
+                .checkbox(&mut self.recolor.enabled, "Ativar recoloração (aplica em IA / Pixel / Export)")
+                .changed();
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("Girar Ordem").color(Color32::WHITE))
+                            .fill(ui_theme::ACCENT_AMBER),
+                    )
+                    .on_hover_text("Alterna qual cor nova vai em cada grupo destravado (1 clique = nova variação)")
+                    .clicked()
+                {
+                    self.recolor_sanzo_rotation = self.recolor_sanzo_rotation.wrapping_add(1);
+                    if let Some(sw_id) = self.recolor_active_sanzo_id {
+                        if let Some(combo) = SANZO_WADA_COMBOS.iter().find(|c| c.id == sw_id) {
+                            self.recolor
+                                .apply_palette_to_unlocked(combo.rgb, self.recolor_sanzo_rotation);
+                        } else {
+                            self.recolor.rotate_unlocked_targets();
+                        }
+                    } else {
+                        self.recolor.rotate_unlocked_targets();
+                    }
+                    changed = true;
+                }
+                if ui
+                    .button("Resetar")
+                    .on_hover_text("Volta todas as cores para as originais da imagem")
+                    .clicked()
+                {
+                    self.recolor.reset_targets();
+                    self.recolor_active_sanzo_id = None;
+                    self.recolor_sanzo_rotation = 0;
+                    changed = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("Salvar PNG/TIFF").color(Color32::WHITE))
+                            .fill(ui_theme::ACCENT_GREEN),
+                    )
+                    .on_hover_text("Salva a imagem recolorida em resolução 100% original (PNG, JPG ou TIFF CMYK/RGB)")
+                    .clicked()
+                {
+                    self.save_recolor_image();
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        ui_theme::card_frame().show(ui, |ui| {
+            ui.label(egui::RichText::new("Cores Principais da Arte").strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.recolor_k, 3..=8)
+                        .text("Grupos")
+                        .clamping(egui::SliderClamping::Always),
+                );
+                if ui
+                    .small_button("Detectar")
+                    .on_hover_text("Re-detecta automaticamente as cores principais da imagem")
+                    .clicked()
+                {
+                    if let Some(base) = &self.recolor_base_preview {
+                        self.recolor.groups = extract_recolor_groups(base, self.recolor_k);
+                        self.recolor_active_sanzo_id = None;
+                        changed = true;
+                    }
+                }
+                let eye_btn = if self.recolor_eyedropper {
+                    egui::Button::new(egui::RichText::new("Conta-gotas (ON)").color(Color32::WHITE))
+                        .fill(ui_theme::ACCENT_AMBER)
+                } else {
+                    egui::Button::new("Conta-gotas")
+                };
+                if ui
+                    .add(eye_btn)
+                    .on_hover_text("Clique em qualquer ponto da imagem para adicionar essa cor como um novo grupo")
+                    .clicked()
+                {
+                    self.recolor_eyedropper = !self.recolor_eyedropper;
+                }
+            });
+
+            ui.label(
+                egui::RichText::new("Fundos neutros claros/escuros já vêm travados para não manchar o papel.")
+                    .small()
+                    .color(ui_theme::TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+
+            let mut remove_idx: Option<usize> = None;
+            let group_count = self.recolor.groups.len();
+            for i in 0..group_count {
+                ui.horizontal(|ui| {
+                    let g = &mut self.recolor.groups[i];
+                    let (src_rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 20.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        src_rect,
+                        3.0,
+                        Color32::from_rgb(g.src[0], g.src[1], g.src[2]),
+                    );
+                    ui.painter().rect_stroke(
+                        src_rect,
+                        3.0,
+                        egui::Stroke::new(1.0_f32, Color32::from_gray(110)),
+                    );
+
+                    ui.label("->");
+
+                    let mut dst_rgb = g.dst;
+                    let picked = ui.color_edit_button_srgb(&mut dst_rgb).changed();
+                    if picked {
+                        g.dst = dst_rgb;
+                        g.locked = false;
+                        self.recolor.enabled = true;
+                        self.recolor_active_sanzo_id = None;
+                        changed = true;
+                    }
+
+                    let pct_label = if g.manual {
+                        "Manual".to_string()
+                    } else {
+                        format!("{:4.1}%", g.area_pct)
+                    };
+                    ui.label(
+                        egui::RichText::new(pct_label)
+                            .monospace()
+                            .small()
+                            .color(ui_theme::TEXT_MUTED),
+                    );
+
+                    let lock_label = if g.locked { "Travada" } else { "Livre" };
+                    let lock_btn = if g.locked {
+                        egui::Button::new(egui::RichText::new(lock_label).small().color(Color32::WHITE))
+                            .fill(Color32::from_rgb(75, 82, 98))
+                    } else {
+                        egui::Button::new(egui::RichText::new(lock_label).small())
+                    };
+                    if ui
+                        .add(lock_btn)
+                        .on_hover_text("Travar protege esta cor original de ser alterada")
+                        .clicked()
+                    {
+                        g.locked = !g.locked;
+                        changed = true;
+                    }
+
+                    if group_count > 1
+                        && ui
+                            .small_button("x")
+                            .on_hover_text("Remover este grupo de cor")
+                            .clicked()
+                    {
+                        remove_idx = Some(i);
+                    }
+                });
+            }
+            if let Some(idx) = remove_idx {
+                self.recolor.groups.remove(idx);
+                changed = true;
+            }
+        });
+
+        ui.add_space(6.0);
+        ui_theme::card_frame().show(ui, |ui| {
+            ui.label(egui::RichText::new("Refino Suave (Oklab)").strong());
+            let mut strength_pct = self.recolor.strength * 100.0;
+            if ui
+                .add(egui::Slider::new(&mut strength_pct, 0.0..=100.0).text("Força (%)"))
+                .changed()
+            {
+                self.recolor.strength = (strength_pct / 100.0).clamp(0.0, 1.0);
+                changed = true;
+            }
+            let mut l_pct = self.recolor.lightness_follow * 100.0;
+            if ui
+                .add(
+                    egui::Slider::new(&mut l_pct, 0.0..=100.0)
+                        .text("Ajuste Brilho (%)"),
+                )
+                .on_hover_text("0% = preserva 100% do claro/escuro original; maior = acompanha o brilho da cor destino")
+                .changed()
+            {
+                self.recolor.lightness_follow = (l_pct / 100.0).clamp(0.0, 1.0);
+                changed = true;
+            }
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.recolor.softness, 0.06..=0.45)
+                        .text("Suavidade"),
+                )
+                .on_hover_text("Controla o quão suave é a transição entre áreas de cores vizinhas")
+                .changed()
+            {
+                changed = true;
+            }
+        });
+
+        ui.add_space(6.0);
+        ui_theme::card_frame().show(ui, |ui| {
+            ui.label(egui::RichText::new("Sanzo Wada — 348 Combinações").strong());
+            ui.label(
+                egui::RichText::new("Clique em qualquer combinação para aplicar nas cores livres da arte:")
+                    .small()
+                    .color(ui_theme::TEXT_MUTED),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.recolor_sanzo_filter, 0, "Todas (348)");
+                ui.selectable_value(&mut self.recolor_sanzo_filter, 2, "2 cores");
+                ui.selectable_value(&mut self.recolor_sanzo_filter, 3, "3 cores");
+                ui.selectable_value(&mut self.recolor_sanzo_filter, 4, "4 cores");
+            });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.recolor_sanzo_search)
+                    .hint_text("Buscar por nº ou nome (ex: 12, Pink, Olive, Blue)...")
+                    .desired_width(ui.available_width()),
+            );
+
+            let q = self.recolor_sanzo_search.trim().to_ascii_lowercase();
+            let active_sw = self.recolor_active_sanzo_id;
+            egui::ScrollArea::vertical()
+                .id_salt("recolor_sanzo_wada_list")
+                .max_height(240.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for combo in SANZO_WADA_COMBOS {
+                        if self.recolor_sanzo_filter != 0
+                            && combo.count != self.recolor_sanzo_filter
+                        {
+                            continue;
+                        }
+                        if !q.is_empty() {
+                            let id_str = combo.id.to_string();
+                            let id_pad = format!("{:03}", combo.id);
+                            if !id_str.contains(&q)
+                                && !id_pad.contains(&q)
+                                && !combo.name.to_ascii_lowercase().contains(&q)
+                            {
+                                continue;
+                            }
+                        }
+                        let is_sel = active_sw == Some(combo.id) && self.recolor.enabled;
+                        let row_res = ui.horizontal(|ui| {
+                            for &[r, g, b] in combo.rgb {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(12.0, 12.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter()
+                                    .rect_filled(rect, 2.0, Color32::from_rgb(r, g, b));
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    2.0,
+                                    egui::Stroke::new(0.6_f32, Color32::from_gray(85)),
+                                );
+                            }
+                            ui.selectable_label(
+                                is_sel,
+                                format!("#{:03} {}", combo.id, combo.name),
+                            )
+                        });
+                        if row_res.inner.clicked() {
+                            self.recolor_sanzo_rotation = 0;
+                            self.recolor_active_sanzo_id = Some(combo.id);
+                            self.recolor.apply_palette_to_unlocked(combo.rgb, 0);
+                            changed = true;
+                        }
+                    }
+                });
+        });
+
+        if changed {
+            self.refresh_recolor_preview(ctx);
+        }
     }
 
     fn render_ai_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -5278,24 +5950,41 @@ impl StudioApp {
             .checkbox(&mut self.params.use_custom_palette, "Usar paleta fixa")
             .changed();
 
-        let selected_preset_label = if !self.params.use_custom_palette {
-            "Automática (da foto)"
+        let selected_preset_label: String = if !self.params.use_custom_palette {
+            "Automática (da foto)".to_string()
         } else {
-            PRESET_PALETTES
-                .iter()
-                .find(|(_, hex)| *hex == self.params.palette_hex.trim())
-                .map(|(name, _)| *name)
-                .unwrap_or("Personalizada (Hex)")
+            let cur_hex = self.params.palette_hex.trim();
+            if cur_hex == SANZO_WADA_ALL_HEX {
+                "Sanzo Wada — Completa (159)".to_string()
+            } else if let Some((name, _)) = PRESET_PALETTES.iter().find(|(_, hex)| *hex == cur_hex) {
+                (*name).to_string()
+            } else if let Some(sw) = self
+                .sanzo_wada_active_id
+                .and_then(|id| SANZO_WADA_COMBOS.iter().find(|c| c.id == id))
+                .or_else(|| SANZO_WADA_COMBOS.iter().find(|c| c.hex == cur_hex))
+            {
+                let mode_tag = if self.sanzo_wada_tones_per_color == 1 && !self.sanzo_wada_include_neutrals {
+                    format!("{} cores", sw.count)
+                } else if self.sanzo_wada_include_neutrals {
+                    format!("{} tons + neutros", self.sanzo_wada_tones_per_color)
+                } else {
+                    format!("{} tons", self.sanzo_wada_tones_per_color)
+                };
+                format!("Sanzo Wada #{:03} ({}): {}", sw.id, mode_tag, sw.name)
+            } else {
+                "Personalizada (Hex)".to_string()
+            }
         };
 
         egui::ComboBox::from_id_salt("palette_preset_combo")
-            .selected_text(selected_preset_label)
+            .selected_text(&selected_preset_label)
             .show_ui(ui, |ui| {
                 if ui
                     .selectable_label(!self.params.use_custom_palette, "Automática (da foto)")
                     .clicked()
                 {
                     self.params.use_custom_palette = false;
+                    self.sanzo_wada_active_id = None;
                     changed = true;
                 }
                 ui.separator();
@@ -5306,8 +5995,22 @@ impl StudioApp {
                         self.params.palette_hex = hex.to_string();
                         self.params.use_custom_palette = true;
                         self.params.unlimited_colors = false;
+                        self.sanzo_wada_active_id = None;
                         changed = true;
                     }
+                }
+                ui.separator();
+                let is_sw_all = self.params.use_custom_palette
+                    && self.params.palette_hex.trim() == SANZO_WADA_ALL_HEX;
+                if ui
+                    .selectable_label(is_sw_all, "Sanzo Wada — Completa (159)")
+                    .clicked()
+                {
+                    self.params.palette_hex = SANZO_WADA_ALL_HEX.to_string();
+                    self.params.use_custom_palette = true;
+                    self.params.unlimited_colors = false;
+                    self.sanzo_wada_active_id = None;
+                    changed = true;
                 }
             });
 
@@ -5319,6 +6022,7 @@ impl StudioApp {
                 )
                 .changed()
             {
+                self.sanzo_wada_active_id = None;
                 changed = true;
             }
         }
@@ -5337,10 +6041,140 @@ impl StudioApp {
                     self.params.palette_hex = hex.to_string();
                     self.params.use_custom_palette = true;
                     self.params.unlimited_colors = false;
+                    self.sanzo_wada_active_id = None;
                     changed = true;
                 }
             }
         });
+
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Sanzo Wada — 348 Combinações")
+            .id_salt("sanzo_wada_browser")
+            .default_open(false)
+            .show(ui, |ui| {
+                let mut sw_opts_changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Tons/cor:");
+                    sw_opts_changed |= ui
+                        .selectable_value(&mut self.sanzo_wada_tones_per_color, 1, "1 (Puro)")
+                        .changed();
+                    sw_opts_changed |= ui
+                        .selectable_value(&mut self.sanzo_wada_tones_per_color, 3, "3")
+                        .changed();
+                    sw_opts_changed |= ui
+                        .selectable_value(&mut self.sanzo_wada_tones_per_color, 5, "5")
+                        .changed();
+                    sw_opts_changed |= ui
+                        .selectable_value(&mut self.sanzo_wada_tones_per_color, 7, "7")
+                        .changed();
+                });
+                sw_opts_changed |= ui
+                    .checkbox(
+                        &mut self.sanzo_wada_include_neutrals,
+                        "Neutros harmonizados (papel + contorno)",
+                    )
+                    .on_hover_text("Adiciona branco/papel, neutro suave e sombra escura harmonizados na temperatura da combinação")
+                    .changed();
+
+                if sw_opts_changed {
+                    if let Some(active_id) = self.sanzo_wada_active_id {
+                        if let Some(combo) = SANZO_WADA_COMBOS.iter().find(|c| c.id == active_id) {
+                            self.params.palette_hex = expand_sanzo_wada_palette(
+                                combo.rgb,
+                                self.sanzo_wada_tones_per_color,
+                                self.sanzo_wada_include_neutrals,
+                            );
+                            self.params.use_custom_palette = true;
+                            self.params.unlimited_colors = false;
+                            changed = true;
+                        }
+                    }
+                }
+
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.sanzo_wada_filter_count, 0, "Todas (348)");
+                    ui.selectable_value(&mut self.sanzo_wada_filter_count, 2, "2 cores");
+                    ui.selectable_value(&mut self.sanzo_wada_filter_count, 3, "3 cores");
+                    ui.selectable_value(&mut self.sanzo_wada_filter_count, 4, "4 cores");
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sanzo_wada_search)
+                            .hint_text("Buscar por nº ou nome (ex: 12, Pink, Blue)...")
+                            .desired_width(ui.available_width() - 56.0),
+                    );
+                    if ui.small_button("159").on_hover_text("Aplicar todas as 159 cores do dicionário Sanzo Wada").clicked() {
+                        self.params.palette_hex = SANZO_WADA_ALL_HEX.to_string();
+                        self.params.use_custom_palette = true;
+                        self.params.unlimited_colors = false;
+                        self.sanzo_wada_active_id = None;
+                        changed = true;
+                    }
+                });
+
+                let q = self.sanzo_wada_search.trim().to_ascii_lowercase();
+                let active_id = self.sanzo_wada_active_id;
+                let cur_hex = self.params.palette_hex.trim().to_string();
+                egui::ScrollArea::vertical()
+                    .id_salt("sanzo_wada_list")
+                    .max_height(210.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for combo in SANZO_WADA_COMBOS {
+                            if self.sanzo_wada_filter_count != 0
+                                && combo.count != self.sanzo_wada_filter_count
+                            {
+                                continue;
+                            }
+                            if !q.is_empty() {
+                                let id_str = combo.id.to_string();
+                                let id_pad = format!("{:03}", combo.id);
+                                if !id_str.contains(&q)
+                                    && !id_pad.contains(&q)
+                                    && !combo.name.to_ascii_lowercase().contains(&q)
+                                {
+                                    continue;
+                                }
+                            }
+                            let is_sel = self.params.use_custom_palette
+                                && (active_id == Some(combo.id) || cur_hex == combo.hex);
+                            let row_res = ui.horizontal(|ui| {
+                                for &[r, g, b] in combo.rgb {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(12.0, 12.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        2.0,
+                                        Color32::from_rgb(r, g, b),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        2.0,
+                                        egui::Stroke::new(0.6_f32, Color32::from_gray(85)),
+                                    );
+                                }
+                                ui.selectable_label(
+                                    is_sel,
+                                    format!("#{:03} {}", combo.id, combo.name),
+                                )
+                            });
+                            if row_res.inner.clicked() {
+                                self.params.palette_hex = expand_sanzo_wada_palette(
+                                    combo.rgb,
+                                    self.sanzo_wada_tones_per_color,
+                                    self.sanzo_wada_include_neutrals,
+                                );
+                                self.params.use_custom_palette = true;
+                                self.params.unlimited_colors = false;
+                                self.sanzo_wada_active_id = Some(combo.id);
+                                changed = true;
+                            }
+                        }
+                    });
+            });
 
         if !self.latest_palette.is_empty() {
             ui.add_space(6.0);
