@@ -34,7 +34,7 @@ Aplicativo desktop (**GUI em `eframe`/`egui`**) e ferramenta **CLI** em Rust par
 
 ## Instalação (Windows)
 
-Baixe o instalador na página de [Releases](https://github.com/Tarnaph/pixel-snapper-studio/releases) (`PixelSnapperStudio-Setup-1.0.0.exe`), que instala o **Pixel Snapper Studio**, o **CLI**, `DirectML.dll` e os modelos `.onnx` configurados.
+Baixe o instalador na página de [Releases](https://github.com/Tarnaph/pixel-snapper-studio/releases) (`PixelSnapperStudio-Setup-1.1.0.exe`), que instala o **Pixel Snapper Studio**, o **CLI**, `DirectML.dll` e os modelos `.onnx` configurados.
 
 ---
 
