@@ -2,7 +2,12 @@
 
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
 use image::codecs::jpeg::JpegEncoder;
-use image::{imageops::FilterType, DynamicImage, GenericImageView, RgbaImage};
+use image::{imageops::FilterType, DynamicImage, GenericImageView, GrayImage, RgbaImage};
+use spritefusion_pixel_snapper::bg_remove::{
+    apply_bg_mask, composite_preview_backdrop, default_bg_models_dir, discover_bg_models,
+    download_bg_model, predict_bg_mask, BgPreviewBackdrop, BgRefineParams, CuratedBgModel,
+    CURATED_BG_MODELS,
+};
 use spritefusion_pixel_snapper::cmyk::{
     load_dynamic_image_from_path, save_cmyk_tiff_file, ColorSpaceMode, CmykConverter, CmykIntent,
     CmykOptions, CmykProfileSpec,
@@ -1196,6 +1201,25 @@ enum ModelDownloadMsg {
     Done(Result<PathBuf, String>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AiSubTab {
+    Upscale,
+    RemoveBg,
+}
+
+struct BgReady {
+    source_full: Arc<RgbaImage>,
+    source_prev: Arc<RgbaImage>,
+    mask_full: Arc<GrayImage>,
+    mask_prev: Arc<GrayImage>,
+    backend: String,
+    elapsed_ms: u128,
+}
+
+enum BgWorkerMsg {
+    Done(Result<BgReady, String>),
+}
+
 enum BatchWorkerMsg {
     Progress(usize, usize, String),
     Done(ExportToast),
@@ -1390,6 +1414,26 @@ struct StudioApp {
     model_dl_rx: Receiver<ModelDownloadMsg>,
     model_dl_tx: Sender<ModelDownloadMsg>,
 
+    // Background Removal (ONNX BiRefNet / RMBG) state
+    ai_sub_tab: AiSubTab,
+    bg_models: Vec<PathBuf>,
+    selected_bg_model: usize,
+    bg_refine: BgRefineParams,
+    bg_backdrop: BgPreviewBackdrop,
+    bg_source_full: Option<Arc<RgbaImage>>,
+    bg_source_preview: Option<Arc<RgbaImage>>,
+    bg_mask_full: Option<Arc<GrayImage>>,
+    bg_mask_preview: Option<Arc<GrayImage>>,
+    bg_preview_rgba: Option<Arc<RgbaImage>>,
+    bg_preview_tex: Option<TextureHandle>,
+    bg_in_progress: bool,
+    bg_last_info: Option<String>,
+    bg_rx: Receiver<BgWorkerMsg>,
+    bg_tx: Sender<BgWorkerMsg>,
+    bg_dl_in_progress: Option<String>,
+    bg_dl_rx: Receiver<ModelDownloadMsg>,
+    bg_dl_tx: Sender<ModelDownloadMsg>,
+
     // Batch export state
     batch_files: Vec<PathBuf>,
     batch_out_dir: Option<PathBuf>,
@@ -1452,6 +1496,9 @@ impl StudioApp {
         let (export_tx, export_rx) = mpsc::channel::<ExportToast>();
         let (ai_tx, ai_rx) = mpsc::channel::<AiWorkerMsg>();
         let (model_dl_tx, model_dl_rx) = mpsc::channel::<ModelDownloadMsg>();
+        let (bg_tx, bg_rx) = mpsc::channel::<BgWorkerMsg>();
+        let (bg_dl_tx, bg_dl_rx) = mpsc::channel::<ModelDownloadMsg>();
+        let bg_models = discover_bg_models();
         let (batch_tx, batch_rx) = mpsc::channel::<BatchWorkerMsg>();
         let (vector_tx, vector_rx) = mpsc::channel::<VectorWorkerMsg>();
         let ctx_clone = cc.egui_ctx.clone();
@@ -1636,6 +1683,25 @@ impl StudioApp {
             model_dl_in_progress: None,
             model_dl_rx,
             model_dl_tx,
+
+            ai_sub_tab: AiSubTab::Upscale,
+            bg_models,
+            selected_bg_model: 0,
+            bg_refine: BgRefineParams::default(),
+            bg_backdrop: BgPreviewBackdrop::Checkerboard,
+            bg_source_full: None,
+            bg_source_preview: None,
+            bg_mask_full: None,
+            bg_mask_preview: None,
+            bg_preview_rgba: None,
+            bg_preview_tex: None,
+            bg_in_progress: false,
+            bg_last_info: None,
+            bg_rx,
+            bg_tx,
+            bg_dl_in_progress: None,
+            bg_dl_rx,
+            bg_dl_tx,
 
             batch_files: Vec::new(),
             batch_out_dir: None,
@@ -1902,6 +1968,13 @@ impl StudioApp {
         self.ai_chain_mode = false;
         self.ai_passes = 0;
         self.current_ai_version_id = None;
+        self.bg_source_full = None;
+        self.bg_source_preview = None;
+        self.bg_mask_full = None;
+        self.bg_mask_preview = None;
+        self.bg_preview_rgba = None;
+        self.bg_preview_tex = None;
+        self.bg_last_info = None;
         self.export_target = ExportTarget::PixelVector;
         self.refresh_pixel_source(ctx);
     }
@@ -3144,6 +3217,80 @@ impl StudioApp {
             }
         }
 
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            match msg {
+                BgWorkerMsg::Done(outcome) => {
+                    self.bg_in_progress = false;
+                    match outcome {
+                        Ok(ready) => {
+                            let (w, h) = ready.source_full.dimensions();
+                            let info = format!(
+                                "{} • {}×{} px • {:.1}s",
+                                ready.backend,
+                                w,
+                                h,
+                                ready.elapsed_ms as f64 / 1000.0
+                            );
+                            self.bg_source_full = Some(ready.source_full);
+                            self.bg_source_preview = Some(ready.source_prev);
+                            self.bg_mask_full = Some(ready.mask_full);
+                            self.bg_mask_preview = Some(ready.mask_prev);
+                            self.bg_last_info = Some(info.clone());
+                            self.error_message = None;
+                            self.status_message = format!("Fundo removido: {}", info);
+                            self.export_toast = Some(ExportToast {
+                                ok: true,
+                                title: format!("Fundo removido ({})", ready.backend),
+                                detail: format!("Ajuste as bordas ao vivo ou clique em Aplicar/Salvar PNG ({}×{} px).", w, h),
+                                primary_path: None,
+                            });
+                            self.active_tab = StudioTab::Ai;
+                            self.ai_sub_tab = AiSubTab::RemoveBg;
+                            self.view_mode = ViewMode::SplitCompare;
+                            self.refresh_bg_preview_texture(ctx);
+                        }
+                        Err(err) => {
+                            self.error_message = Some(err.clone());
+                            self.export_toast = Some(ExportToast {
+                                ok: false,
+                                title: "Falha ao remover fundo".to_string(),
+                                detail: err,
+                                primary_path: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        while let Ok(dl) = self.bg_dl_rx.try_recv() {
+            let fname = self.bg_dl_in_progress.take().unwrap_or_default();
+            match dl {
+                ModelDownloadMsg::Done(Ok(path)) => {
+                    self.bg_models = discover_bg_models();
+                    if let Some(idx) = self.bg_models.iter().position(|p| p == &path) {
+                        self.selected_bg_model = idx;
+                    }
+                    self.status_message = format!("Modelo de recorte instalado: {}", fname);
+                    self.export_toast = Some(ExportToast {
+                        ok: true,
+                        title: "Modelo Remover Fundo instalado".to_string(),
+                        detail: format!("{} pronto para usar!", fname),
+                        primary_path: None,
+                    });
+                }
+                ModelDownloadMsg::Done(Err(err)) => {
+                    self.error_message = Some(err.clone());
+                    self.export_toast = Some(ExportToast {
+                        ok: false,
+                        title: format!("Falha ao baixar {}", fname),
+                        detail: err,
+                        primary_path: None,
+                    });
+                }
+            }
+        }
+
         while let Ok(msg) = self.batch_rx.try_recv() {
             match msg {
                 BatchWorkerMsg::Progress(done, total, name) => {
@@ -4315,34 +4462,60 @@ impl eframe::App for StudioApp {
                         )
                     }
                     StudioTab::Pattern | StudioTab::Ai => {
-                        let base_tex = ab_cache
-                            .and_then(|c| c.raw_tex.as_ref())
-                            .or(self.raw_original_tex.as_ref());
-                        let base_dims = ab_cache.and_then(|c| c.raw_dims).or(orig_dims);
-                        let after = if let Some(c) = ab_cache {
-                            c.ai_tex.as_ref()
-                        } else {
-                            self.ai_blended_tex.as_ref()
-                        };
-                        let shown_ai_dims = ab_cache.and_then(|c| c.ai_dims).or(ai_dims);
-                        let shown_ai_scale = ab_cache
-                            .map(|c| c.ai_scale_factor)
-                            .unwrap_or(self.ai_scale_factor);
-                        let right_text = if after.is_some() {
-                            format!(
-                                "IA {}x{}",
-                                shown_ai_scale,
-                                fmt_dims(shown_ai_dims)
+                        if self.active_tab == StudioTab::Ai && self.ai_sub_tab == AiSubTab::RemoveBg {
+                            let base_tex = self
+                                .ai_blended_tex
+                                .as_ref()
+                                .or(self.raw_original_tex.as_ref());
+                            let base_dims = if self.ai_blended_tex.is_some() {
+                                ai_dims.or(orig_dims)
+                            } else {
+                                orig_dims
+                            };
+                            let right_tex = self.bg_preview_tex.as_ref();
+                            let right_text = if self.bg_in_progress {
+                                "Removendo fundo (IA)...".to_string()
+                            } else if right_tex.is_some() {
+                                format!("Sem Fundo (Ao Vivo){}", fmt_dims(base_dims))
+                            } else {
+                                "Clique em 'Remover Fundo (IA)'...".to_string()
+                            };
+                            (
+                                base_tex,
+                                right_tex.or(base_tex),
+                                format!("Original{}", fmt_dims(base_dims)),
+                                right_text,
                             )
                         } else {
-                            "Aguardando IA...".to_string()
-                        };
-                        (
-                            base_tex,
-                            after.or(base_tex),
-                            format!("Original{}", fmt_dims(base_dims)),
-                            right_text,
-                        )
+                            let base_tex = ab_cache
+                                .and_then(|c| c.raw_tex.as_ref())
+                                .or(self.raw_original_tex.as_ref());
+                            let base_dims = ab_cache.and_then(|c| c.raw_dims).or(orig_dims);
+                            let after = if let Some(c) = ab_cache {
+                                c.ai_tex.as_ref()
+                            } else {
+                                self.ai_blended_tex.as_ref()
+                            };
+                            let shown_ai_dims = ab_cache.and_then(|c| c.ai_dims).or(ai_dims);
+                            let shown_ai_scale = ab_cache
+                                .map(|c| c.ai_scale_factor)
+                                .unwrap_or(self.ai_scale_factor);
+                            let right_text = if after.is_some() {
+                                format!(
+                                    "IA {}x{}",
+                                    shown_ai_scale,
+                                    fmt_dims(shown_ai_dims)
+                                )
+                            } else {
+                                "Aguardando IA...".to_string()
+                            };
+                            (
+                                base_tex,
+                                after.or(base_tex),
+                                format!("Original{}", fmt_dims(base_dims)),
+                                right_text,
+                            )
+                        }
                     }
                     StudioTab::Vector => {
                         let use_ai = self.vector_use_ai_source && self.ai_blended_tex.is_some();
@@ -4512,6 +4685,7 @@ impl eframe::App for StudioApp {
             }
 
             if self.ai_in_progress
+                || self.bg_in_progress
                 || self.batch_in_progress.is_some()
                 || self.export_in_progress.is_some()
                 || self.export_toast.is_some()
@@ -5385,7 +5559,450 @@ impl StudioApp {
         }
     }
 
+    fn start_bg_remove(&mut self, ctx: &egui::Context) {
+        if self.bg_in_progress {
+            return;
+        }
+        let Some(model_path) = self.bg_models.get(self.selected_bg_model).cloned() else {
+            self.error_message = Some("Baixe ou selecione um modelo .onnx de remoção de fundo.".into());
+            return;
+        };
+        let src_full: Option<RgbaImage> = if let Some(ai_full) = &self.ai_raw_full {
+            Some((**ai_full).clone())
+        } else {
+            self.raw_original.as_ref().map(|d| d.to_rgba8())
+        };
+        let Some(src_full) = src_full else {
+            self.error_message = Some("Abra uma imagem primeiro.".into());
+            return;
+        };
+
+        self.bg_in_progress = true;
+        self.error_message = None;
+        self.status_message = "Removendo fundo com IA (GPU/CPU)...".to_string();
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = predict_bg_mask(&src_full, &model_path).map(|(mask_full, backend)| {
+                let (w, h) = src_full.dimensions();
+                let max_prev = 1280u32;
+                let (source_prev, mask_prev) = if w.max(h) > max_prev {
+                    let scale = max_prev as f32 / w.max(h) as f32;
+                    let pw = ((w as f32 * scale).round() as u32).max(1);
+                    let ph = ((h as f32 * scale).round() as u32).max(1);
+                    (
+                        image::imageops::resize(&src_full, pw, ph, FilterType::Triangle),
+                        image::imageops::resize(&mask_full, pw, ph, FilterType::Triangle),
+                    )
+                } else {
+                    (src_full.clone(), mask_full.clone())
+                };
+                BgReady {
+                    source_full: Arc::new(src_full),
+                    source_prev: Arc::new(source_prev),
+                    mask_full: Arc::new(mask_full),
+                    mask_prev: Arc::new(mask_prev),
+                    backend,
+                    elapsed_ms: started.elapsed().as_millis(),
+                }
+            });
+            let _ = tx.send(BgWorkerMsg::Done(result.map_err(|e| e.to_string())));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_bg_model_download(&mut self, ctx: &egui::Context, model: CuratedBgModel) {
+        if self.bg_dl_in_progress.is_some() {
+            return;
+        }
+        self.bg_dl_in_progress = Some(model.filename.to_string());
+        self.status_message = format!("Baixando {} ({})...", model.label, model.approx_size);
+        let tx = self.bg_dl_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let dest = default_bg_models_dir();
+            let res = download_bg_model(&model, &dest).map_err(|e| e.to_string());
+            let _ = tx.send(ModelDownloadMsg::Done(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn refresh_bg_preview_texture(&mut self, ctx: &egui::Context) {
+        let (Some(src_prev), Some(mask_prev)) = (&self.bg_source_preview, &self.bg_mask_preview) else {
+            return;
+        };
+        let cutout = apply_bg_mask(src_prev, mask_prev, self.bg_refine);
+        let composited = composite_preview_backdrop(&cutout, self.bg_backdrop);
+        let tex = ctx.load_texture(
+            "bg_remove_preview_tex",
+            rgba_to_color_image(&composited),
+            TextureOptions::LINEAR,
+        );
+        self.bg_preview_rgba = Some(Arc::new(cutout));
+        self.bg_preview_tex = Some(tex);
+    }
+
+    fn apply_bg_to_active_image(&mut self, ctx: &egui::Context) {
+        let (Some(src_full), Some(mask_full)) = (self.bg_source_full.clone(), self.bg_mask_full.clone()) else {
+            return;
+        };
+        let cutout_full = apply_bg_mask(&src_full, &mask_full, self.bg_refine);
+        self.raw_loaded = Some(Arc::new(DynamicImage::ImageRgba8(cutout_full)));
+        self.transform_rot90 = 0;
+        self.crop_norm = None;
+        self.rebuild_prepared_source(ctx, true);
+        self.record_history_step(Some("Fundo removido (IA)".to_string()));
+        self.status_message = "Fundo removido aplicado à imagem ativa!".to_string();
+        self.export_toast = Some(ExportToast {
+            ok: true,
+            title: "Recorte aplicado".to_string(),
+            detail: "A imagem ativa agora está com fundo transparente (pronta para Pattern, Vetor ou Export PNG).".to_string(),
+            primary_path: None,
+        });
+    }
+
+    fn save_bg_png_dialog(&mut self) {
+        let (Some(src_full), Some(mask_full)) = (self.bg_source_full.clone(), self.bg_mask_full.clone()) else {
+            return;
+        };
+        let stem = self
+            .source_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("imagem");
+        let default_name = format!("{}_sem_fundo.png", stem);
+        if let Some(save_path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("PNG Transparente", &["png"])
+            .save_file()
+        {
+            let cutout_full = apply_bg_mask(&src_full, &mask_full, self.bg_refine);
+            match cutout_full.save(&save_path) {
+                Ok(()) => {
+                    self.status_message = format!("PNG transparente salvo em {}", save_path.display());
+                    self.export_toast = Some(ExportToast {
+                        ok: true,
+                        title: "PNG Transparente salvo!".to_string(),
+                        detail: save_path.display().to_string(),
+                        primary_path: Some(save_path),
+                    });
+                }
+                Err(e) => {
+                    self.error_message = Some(format!("Erro ao salvar PNG: {}", e));
+                }
+            }
+        }
+    }
+
+    fn render_bg_remove_subtab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(egui::RichText::new("Remover Fundo com IA (BiRefNet / RMBG)").strong());
+        ui.label(
+            egui::RichText::new(
+                "Recorte de alta precisão offline na GPU com preview ao vivo, ajuste de bordas e descontaminação de halo.",
+            )
+            .small()
+            .color(ui_theme::text_muted(ui)),
+        );
+        ui.add_space(6.0);
+
+        ui.label(egui::RichText::new("Modelo de Recorte (.onnx)").strong());
+        if self.bg_models.is_empty() {
+            ui.colored_label(
+                ui_theme::status_warn(ui),
+                "Nenhum modelo instalado — clique em 'Baixar' em um dos modelos abaixo (recomendado: BiRefNet Lite).",
+            );
+        } else {
+            let current_name = self
+                .bg_models
+                .get(self.selected_bg_model)
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("modelo.onnx")
+                .to_string();
+            egui::ComboBox::from_id_salt("bg_model_combo")
+                .width(ui.available_width() - 8.0)
+                .selected_text(&current_name)
+                .show_ui(ui, |ui| {
+                    for (idx, p) in self.bg_models.iter().enumerate() {
+                        let name = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("modelo.onnx");
+                        ui.selectable_value(&mut self.selected_bg_model, idx, name);
+                    }
+                });
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Escolher .onnx...").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("ONNX Model", &["onnx"])
+                    .pick_file()
+                {
+                    if let Some(pos) = self.bg_models.iter().position(|p| p == &path) {
+                        self.selected_bg_model = pos;
+                    } else {
+                        self.bg_models.push(path);
+                        self.selected_bg_model = self.bg_models.len() - 1;
+                    }
+                }
+            }
+            if ui.small_button("Pasta bg_remove\\").clicked() {
+                let dir = default_bg_models_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                open_file_in_os(&dir);
+            }
+            if ui.small_button("Recarregar").clicked() {
+                self.bg_models = discover_bg_models();
+                self.selected_bg_model = 0;
+            }
+        });
+
+        ui.add_space(4.0);
+        if self.bg_in_progress {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(egui::RichText::new("Recortando fundo na GPU/CPU...").strong());
+            });
+        } else {
+            let can_run = self.raw_original.is_some() && !self.bg_models.is_empty();
+            if ui
+                .add_enabled(
+                    can_run,
+                    egui::Button::new(
+                        egui::RichText::new("✂ Remover Fundo (IA)")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .min_size([ui.available_width(), 34.0].into())
+                    .fill(ui_theme::ACCENT_GREEN),
+                )
+                .clicked()
+            {
+                self.start_bg_remove(ctx);
+            }
+        }
+
+        if let Some(info) = &self.bg_last_info {
+            ui.colored_label(ui_theme::status_ok(ui), format!("✔ {}", info));
+        }
+
+        if self.bg_mask_preview.is_some() {
+            ui.add_space(6.0);
+            ui_theme::card_frame(ui).show(ui, |ui| {
+                ui.label(egui::RichText::new("Ajuste Fino das Bordas (Ao Vivo)").strong());
+                ui.add_space(4.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Fundo preview:").small());
+                    let mut bd_changed = false;
+                    for (bd, lbl) in [
+                        (BgPreviewBackdrop::Checkerboard, "Xadrez"),
+                        (BgPreviewBackdrop::Dark, "Escuro"),
+                        (BgPreviewBackdrop::Light, "Claro"),
+                        (BgPreviewBackdrop::ChromaGreen, "Verde"),
+                    ] {
+                        bd_changed |= ui.selectable_value(&mut self.bg_backdrop, bd, lbl).changed();
+                    }
+                    if bd_changed {
+                        self.refresh_bg_preview_texture(ctx);
+                    }
+                });
+
+                ui.add_space(4.0);
+                let mut changed = false;
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.bg_refine.edge_shift, -6..=6)
+                            .text("Encolher / Expandir (px)"),
+                    )
+                    .on_hover_text("Valores negativos (-1 ou -2) removem bordinha branca ao redor do recorte")
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.bg_refine.feather, 0.0..=6.0)
+                            .step_by(0.5)
+                            .text("Suavidade (Feather)"),
+                    )
+                    .changed();
+                let mut contrast_pct = (self.bg_refine.contrast * 100.0).round();
+                if ui
+                    .add(egui::Slider::new(&mut contrast_pct, 0.0..=100.0).text("Corte Firme (%)"))
+                    .on_hover_text("0% = recorte suave/natural; 50–100% = bordas mais secas")
+                    .changed()
+                {
+                    self.bg_refine.contrast = contrast_pct / 100.0;
+                    changed = true;
+                }
+                let mut defringe_pct = (self.bg_refine.defringe * 100.0).round();
+                if ui
+                    .add(egui::Slider::new(&mut defringe_pct, 0.0..=100.0).text("Descontaminar Borda (%)"))
+                    .on_hover_text("Remove o reflexo/halo da cor do fundo antigo nas bordas semitransparentes")
+                    .changed()
+                {
+                    self.bg_refine.defringe = defringe_pct / 100.0;
+                    changed = true;
+                }
+                ui.horizontal(|ui| {
+                    changed |= ui.checkbox(&mut self.bg_refine.invert, "Inverter máscara").changed();
+                    if ui.small_button("Resetar bordas").clicked() {
+                        self.bg_refine = BgRefineParams::default();
+                        changed = true;
+                    }
+                });
+
+                if changed {
+                    self.refresh_bg_preview_texture(ctx);
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("✔ Aplicar na Imagem")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ui_theme::ACCENT_BLUE),
+                        )
+                        .on_hover_text("Substitui a imagem ativa pelo recorte em resolução cheia (com Ctrl+Z)")
+                        .clicked()
+                    {
+                        self.apply_bg_to_active_image(ctx);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("💾 Salvar PNG...")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ui_theme::ACCENT_GREEN),
+                        )
+                        .clicked()
+                    {
+                        self.save_bg_png_dialog();
+                    }
+                });
+            });
+        }
+
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new("⬇ Modelos de Remoção de Fundo (1 clique)")
+            .default_open(self.bg_models.is_empty())
+            .show(ui, |ui| {
+                for &m in CURATED_BG_MODELS {
+                    let installed_idx = self.bg_models.iter().position(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.eq_ignore_ascii_case(m.filename))
+                            .unwrap_or(false)
+                    });
+                    let is_active = installed_idx == Some(self.selected_bg_model);
+                    let card = if is_active {
+                        ui_theme::card_active_frame(ui)
+                    } else {
+                        ui_theme::card_frame(ui)
+                    };
+                    card.inner_margin(egui::Margin::symmetric(6.0, 5.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    ui_theme::status_warn(ui),
+                                    egui::RichText::new(format!("{} • {}", m.badge, m.approx_size))
+                                        .small()
+                                        .strong(),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if let Some(idx) = installed_idx {
+                                        let use_txt = if is_active { "✔ Ativo" } else { "Usar" };
+                                        if ui.small_button(use_txt).clicked() {
+                                            self.selected_bg_model = idx;
+                                        }
+                                    } else {
+                                        let busy = self.bg_dl_in_progress.is_some();
+                                        if ui
+                                            .add_enabled(!busy, egui::Button::new("Baixar").small())
+                                            .clicked()
+                                        {
+                                            self.start_bg_model_download(ctx, m);
+                                        }
+                                    }
+                                });
+                            });
+                            let lbl = if is_active {
+                                egui::RichText::new(m.label)
+                                    .strong()
+                                    .color(ui_theme::accent_link(ui))
+                            } else {
+                                egui::RichText::new(m.label).strong()
+                            };
+                            ui.label(lbl);
+                            ui.label(
+                                egui::RichText::new(m.description)
+                                    .small()
+                                    .color(ui_theme::text_muted(ui)),
+                            );
+                        });
+                }
+                if let Some(dl_name) = &self.bg_dl_in_progress {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!("Baixando {}...", dl_name));
+                    });
+                }
+            });
+    }
+
     fn render_ai_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.columns(2, |cols| {
+            let sub_btn = |ui: &mut egui::Ui, active: bool, label: &str, accent: Color32| -> bool {
+                let fill = if active {
+                    accent
+                } else {
+                    ui_theme::tab_inactive_bg(ui)
+                };
+                let text_color = if active {
+                    Color32::WHITE
+                } else {
+                    ui_theme::tab_inactive_text(ui)
+                };
+                ui.add_sized(
+                    [ui.available_width(), 28.0],
+                    egui::Button::new(egui::RichText::new(label).strong().small().color(text_color))
+                        .fill(fill)
+                        .rounding(5.0),
+                )
+                .clicked()
+            };
+            if sub_btn(
+                &mut cols[0],
+                self.ai_sub_tab == AiSubTab::Upscale,
+                "✨ Upscale & Textura",
+                ui_theme::ACCENT_BLUE,
+            ) {
+                self.ai_sub_tab = AiSubTab::Upscale;
+            }
+            if sub_btn(
+                &mut cols[1],
+                self.ai_sub_tab == AiSubTab::RemoveBg,
+                "✂ Remover Fundo",
+                ui_theme::ACCENT_GREEN,
+            ) {
+                self.ai_sub_tab = AiSubTab::RemoveBg;
+            }
+        });
+        ui.add_space(6.0);
+
+        if self.ai_sub_tab == AiSubTab::RemoveBg {
+            self.render_bg_remove_subtab(ui, ctx);
+            return;
+        }
+
         ui.label(egui::RichText::new("Super-Resolução & Restauração IA").strong());
         ui.label(
             egui::RichText::new(

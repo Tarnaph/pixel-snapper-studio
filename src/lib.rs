@@ -1,3 +1,5 @@
+#[cfg(not(target_arch = "wasm32"))]
+pub mod bg_remove;
 pub mod cmyk;
 pub mod pattern;
 pub mod photo;
