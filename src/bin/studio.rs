@@ -5495,7 +5495,24 @@ impl StudioApp {
             if let Some(sel_path) = self.ai_models.get(self.selected_ai_model).cloned() {
                 if let Some(info) = find_curated_model_info(&sel_path) {
                     ui_theme::info_card_frame(ui).show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let (badge_txt, badge_bg) = if info.is_texture {
+                                    ("TEXTURA", ui_theme::ACCENT_GREEN)
+                                } else {
+                                    ("UPSCALE", ui_theme::ACCENT_BLUE)
+                                };
+                                egui::Frame::none()
+                                    .fill(badge_bg)
+                                    .rounding(3.0)
+                                    .inner_margin(egui::Margin::symmetric(5.0, 1.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(badge_txt)
+                                                .small()
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        );
+                                    });
                                 ui.colored_label(
                                     ui_theme::status_warn(ui),
                                     egui::RichText::new(info.tier).small().strong(),
@@ -5559,98 +5576,153 @@ impl StudioApp {
             }
         });
 
-        egui::CollapsingHeader::new("⬇ Modelos Especializados (Tiers • 1x–4x)")
+        egui::CollapsingHeader::new("⬇ Modelos Especializados (Textura vs Upscale)")
             .default_open(true)
             .show(ui, |ui| {
-                for &m in CURATED_ONNX_MODELS {
-                    let installed_idx = self.ai_models.iter().position(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| n.eq_ignore_ascii_case(m.filename))
-                            .unwrap_or(false)
-                    });
-                    let key = m.filename.to_ascii_lowercase();
-                    let cur_model_scale = self.ai_model_scales.get(&key).copied().flatten();
-                    let is_active = installed_idx == Some(self.selected_ai_model);
+                let groups: [(&str, &str, bool, Color32); 2] = [
+                    (
+                        "Recuperar & Preservar Textura",
+                        "Mantém e puxa fibras, linho, papel, madeira e grão — sem plastificar.",
+                        true,
+                        ui_theme::ACCENT_GREEN,
+                    ),
+                    (
+                        "Upscale (Ampliar & Limpar)",
+                        "Amplia com nitidez limpa e remove ruído/compressão JPEG.",
+                        false,
+                        ui_theme::ACCENT_BLUE,
+                    ),
+                ];
 
-                    let card = if is_active {
-                        ui_theme::card_active_frame(ui)
-                    } else {
-                        ui_theme::card_frame(ui)
-                    };
-                    card.inner_margin(egui::Margin::symmetric(6.0, 5.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.colored_label(
-                                    ui_theme::status_warn(ui),
-                                    egui::RichText::new(format!("{} • {}", m.tier, m.approx_size))
+                for (group_title, group_desc, want_texture, badge_bg) in groups {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let tag = if want_texture { "TEXTURA" } else { "UPSCALE" };
+                        egui::Frame::none()
+                            .fill(badge_bg)
+                            .rounding(4.0)
+                            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(tag)
                                         .small()
-                                        .strong(),
+                                        .strong()
+                                        .color(Color32::WHITE),
                                 );
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if let Some(idx) = installed_idx {
-                                        let use_txt = if is_active { "✔ Ativo" } else { "Usar" };
-                                        if ui.small_button(use_txt).clicked() {
-                                            self.selected_ai_model = idx;
-                                        }
-                                    } else {
-                                        let busy = self.model_dl_in_progress.is_some();
-                                        if ui
-                                            .add_enabled(!busy, egui::Button::new("Baixar").small())
-                                            .clicked()
-                                        {
-                                            self.start_model_download(ctx, m);
-                                        }
-                                    }
-                                });
                             });
-                            let label_rt = if is_active {
-                                egui::RichText::new(m.label)
-                                    .strong()
-                                    .color(ui_theme::accent_link(ui))
-                            } else {
-                                egui::RichText::new(m.label).strong()
-                            };
-                            ui.label(label_rt);
-                            ui.label(
-                                egui::RichText::new(m.description)
-                                    .small()
-                                    .color(ui_theme::text_muted(ui)),
-                            );
-                            if let Some(idx) = installed_idx {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(6.0);
-                                    for (opt, lbl) in [
-                                        (None, "Nativa"),
-                                        (Some(1u32), "1x"),
-                                        (Some(2u32), "2x"),
-                                        (Some(3u32), "3x"),
-                                        (Some(4u32), "4x"),
-                                    ] {
-                                        let selected_chip = cur_model_scale == opt;
-                                        let btn = if selected_chip {
-                                            egui::Button::new(
-                                                egui::RichText::new(lbl)
-                                                    .small()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(if is_active {
-                                                Color32::from_rgb(45, 105, 190)
-                                            } else {
-                                                Color32::from_rgb(65, 80, 105)
-                                            })
-                                        } else {
-                                            egui::Button::new(egui::RichText::new(lbl).small())
-                                        };
-                                        if ui.add(btn).clicked() {
-                                            self.selected_ai_model = idx;
-                                            self.ai_model_scales.insert(key.clone(), opt);
-                                            save_studio_settings(self);
-                                        }
-                                    }
-                                });
-                            }
+                        ui.label(egui::RichText::new(group_title).strong());
+                    });
+                    ui.label(
+                        egui::RichText::new(group_desc)
+                            .small()
+                            .color(ui_theme::text_muted(ui)),
+                    );
+                    ui.add_space(2.0);
+
+                    for &m in CURATED_ONNX_MODELS.iter().filter(|m| m.is_texture == want_texture) {
+                        let installed_idx = self.ai_models.iter().position(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|n| n.eq_ignore_ascii_case(m.filename))
+                                .unwrap_or(false)
                         });
+                        let key = m.filename.to_ascii_lowercase();
+                        let cur_model_scale = self.ai_model_scales.get(&key).copied().flatten();
+                        let is_active = installed_idx == Some(self.selected_ai_model);
+
+                        let card = if is_active {
+                            ui_theme::card_active_frame(ui)
+                        } else {
+                            ui_theme::card_frame(ui)
+                        };
+                        card.inner_margin(egui::Margin::symmetric(6.0, 5.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let badge_txt = if m.is_texture { "TEXTURA" } else { "UPSCALE" };
+                                    egui::Frame::none()
+                                        .fill(badge_bg)
+                                        .rounding(3.0)
+                                        .inner_margin(egui::Margin::symmetric(4.0, 1.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(badge_txt)
+                                                    .small()
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            );
+                                        });
+                                    ui.colored_label(
+                                        ui_theme::status_warn(ui),
+                                        egui::RichText::new(format!("{} • {}", m.tier, m.approx_size))
+                                            .small()
+                                            .strong(),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if let Some(idx) = installed_idx {
+                                            let use_txt = if is_active { "✔ Ativo" } else { "Usar" };
+                                            if ui.small_button(use_txt).clicked() {
+                                                self.selected_ai_model = idx;
+                                            }
+                                        } else {
+                                            let busy = self.model_dl_in_progress.is_some();
+                                            if ui
+                                                .add_enabled(!busy, egui::Button::new("Baixar").small())
+                                                .clicked()
+                                            {
+                                                self.start_model_download(ctx, m);
+                                            }
+                                        }
+                                    });
+                                });
+                                let label_rt = if is_active {
+                                    egui::RichText::new(m.label)
+                                        .strong()
+                                        .color(ui_theme::accent_link(ui))
+                                } else {
+                                    egui::RichText::new(m.label).strong()
+                                };
+                                ui.label(label_rt);
+                                ui.label(
+                                    egui::RichText::new(m.description)
+                                        .small()
+                                        .color(ui_theme::text_muted(ui)),
+                                );
+                                if let Some(idx) = installed_idx {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(6.0);
+                                        for (opt, lbl) in [
+                                            (None, "Nativa"),
+                                            (Some(1u32), "1x"),
+                                            (Some(2u32), "2x"),
+                                            (Some(3u32), "3x"),
+                                            (Some(4u32), "4x"),
+                                        ] {
+                                            let selected_chip = cur_model_scale == opt;
+                                            let btn = if selected_chip {
+                                                egui::Button::new(
+                                                    egui::RichText::new(lbl)
+                                                        .small()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(if is_active {
+                                                    Color32::from_rgb(45, 105, 190)
+                                                } else {
+                                                    Color32::from_rgb(65, 80, 105)
+                                                })
+                                            } else {
+                                                egui::Button::new(egui::RichText::new(lbl).small())
+                                            };
+                                            if ui.add(btn).clicked() {
+                                                self.selected_ai_model = idx;
+                                                self.ai_model_scales.insert(key.clone(), opt);
+                                                save_studio_settings(self);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                    }
+                    ui.add_space(4.0);
                 }
                 if let Some(dl_name) = &self.model_dl_in_progress {
                     ui.horizontal(|ui| {
