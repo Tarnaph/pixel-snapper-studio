@@ -91,6 +91,13 @@ spritefusion-pixel-snapper.exe --list-models
 
 ---
 
+## Contribuidores
+
+- [@Tarnaph](https://github.com/Tarnaph)
+- [@parrababydecor-commits](https://github.com/parrababydecor-commits) (Parra Baby)
+
+---
+
 ## Licença
 
 MIT License — veja o arquivo [LICENSE](LICENSE).
