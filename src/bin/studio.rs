@@ -26,6 +26,10 @@ use spritefusion_pixel_snapper::upscale_ai::{
     find_curated_model_info, upscale_image_onnx_with_cancel, AiBackend, AiToneParams,
     CuratedOnnxModel, CURATED_ONNX_MODELS,
 };
+use spritefusion_pixel_snapper::vectorize::{
+    build_vector_pro_pdf, render_cubic_layers_rgba, vectorize_pro, VectorPreset, VectorProOptions,
+    VectorProResult,
+};
 use spritefusion_pixel_snapper::{parse_palette_hex, snap_dynamic_image, Config};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -63,6 +67,7 @@ mod ui_theme {
     pub const ACCENT_PROOF: Color32 = Color32::from_rgb(145, 68, 168);
     pub const ACCENT_GAMUT: Color32 = Color32::from_rgb(200, 42, 152);
     pub const ACCENT_AMBER: Color32 = Color32::from_rgb(195, 115, 25);
+    pub const ACCENT_VECTOR: Color32 = Color32::from_rgb(20, 150, 195);
 
     pub const STATUS_OK: Color32 = Color32::from_rgb(135, 225, 165);
     pub const STATUS_WARN: Color32 = Color32::from_rgb(245, 195, 95);
@@ -179,6 +184,7 @@ enum StudioTab {
     Recolor,
     Ai,
     Pixel,
+    Vector,
     Export,
 }
 
@@ -381,6 +387,7 @@ impl AbVisualCache {
             StudioTab::Recolor => self.raw_tex.is_some(),
             StudioTab::Ai => self.ai_tex.is_some() || self.raw_tex.is_some(),
             StudioTab::Pixel | StudioTab::Export => self.result_tex.is_some(),
+            StudioTab::Vector => self.raw_tex.is_some(),
         }
     }
 }
@@ -628,6 +635,7 @@ fn load_studio_settings() -> PersistedSettings {
                     "pattern" => StudioTab::Pattern,
                     "recolor" => StudioTab::Recolor,
                     "ai" => StudioTab::Ai,
+                    "vector" => StudioTab::Vector,
                     "export" => StudioTab::Export,
                     _ => StudioTab::Pixel,
                 };
@@ -742,6 +750,7 @@ fn save_studio_settings(app: &StudioApp) {
             StudioTab::Recolor => "recolor",
             StudioTab::Ai => "ai",
             StudioTab::Pixel => "pixel",
+            StudioTab::Vector => "vector",
             StudioTab::Export => "export",
         }
     ));
@@ -1141,6 +1150,11 @@ enum AiWorkerMsg {
     Done(Result<AiReadyData, String>),
 }
 
+struct VectorWorkerMsg {
+    job_id: u64,
+    outcome: Result<VectorProResult, String>,
+}
+
 struct StudioApp {
     active_tab: StudioTab,
     params: RenderParams,
@@ -1265,6 +1279,21 @@ struct StudioApp {
     batch_rx: Receiver<BatchWorkerMsg>,
     batch_tx: Sender<BatchWorkerMsg>,
 
+    // Pro Vectorizer tab state
+    vector_opts: VectorProOptions,
+    vector_use_ai_source: bool,
+    vector_wireframe: bool,
+    vector_result: Option<VectorProResult>,
+    vector_preview_rgba: Option<Arc<RgbaImage>>,
+    vector_preview_tex: Option<TextureHandle>,
+    vector_wireframe_rgba: Option<Arc<RgbaImage>>,
+    vector_wireframe_tex: Option<TextureHandle>,
+    vector_in_progress: bool,
+    vector_job_counter: u64,
+    vector_latest_job_id: u64,
+    vector_rx: Receiver<VectorWorkerMsg>,
+    vector_tx: Sender<VectorWorkerMsg>,
+
     // Pixel preview caches
     pixel_source_preview: Option<Arc<DynamicImage>>,
     pixel_source_rgba: Option<Arc<RgbaImage>>,
@@ -1304,6 +1333,7 @@ impl StudioApp {
         let (ai_tx, ai_rx) = mpsc::channel::<AiWorkerMsg>();
         let (model_dl_tx, model_dl_rx) = mpsc::channel::<ModelDownloadMsg>();
         let (batch_tx, batch_rx) = mpsc::channel::<BatchWorkerMsg>();
+        let (vector_tx, vector_rx) = mpsc::channel::<VectorWorkerMsg>();
         let ctx_clone = cc.egui_ctx.clone();
         let ai_models = discover_onnx_models();
         let saved = load_studio_settings();
@@ -1494,6 +1524,20 @@ impl StudioApp {
             batch_cancel_flag: None,
             batch_rx,
             batch_tx,
+
+            vector_opts: VectorProOptions::default(),
+            vector_use_ai_source: true,
+            vector_wireframe: false,
+            vector_result: None,
+            vector_preview_rgba: None,
+            vector_preview_tex: None,
+            vector_wireframe_rgba: None,
+            vector_wireframe_tex: None,
+            vector_in_progress: false,
+            vector_job_counter: 0,
+            vector_latest_job_id: 0,
+            vector_rx,
+            vector_tx,
 
             pixel_source_preview: None,
             pixel_source_rgba: None,
@@ -2144,8 +2188,17 @@ impl StudioApp {
         self.ab_prev_committed = None;
         self.last_committed_cache = AbVisualCache::default();
         self.selected_palette_idx = None;
+        self.vector_result = None;
+        self.vector_preview_rgba = None;
+        self.vector_preview_tex = None;
+        self.vector_wireframe_rgba = None;
+        self.vector_wireframe_tex = None;
+        self.vector_in_progress = false;
         self.error_message = None;
         self.rebuild_prepared_source(ctx, true);
+        if self.active_tab == StudioTab::Vector {
+            self.trigger_vectorize_pro(ctx);
+        }
         self.history = vec![HistoryEntry {
             label: "Imagem inicial".to_string(),
             snapshot: self.current_snapshot(),
@@ -2269,6 +2322,7 @@ impl StudioApp {
                 let mut cache = None;
                 src.resolve(&mut cache).to_rgba8()
             }),
+            StudioTab::Vector => self.vector_preview_rgba.as_ref().map(|img| (**img).clone()),
             StudioTab::Pixel | StudioTab::Export => {
                 if self.export_target == ExportTarget::AiPhoto {
                     self.current_ai_render_source().map(|src| {
@@ -2988,6 +3042,42 @@ impl StudioApp {
                 }
             }
         }
+
+        while let Ok(msg) = self.vector_rx.try_recv() {
+            if msg.job_id < self.vector_latest_job_id {
+                continue;
+            }
+            self.vector_in_progress = false;
+            match msg.outcome {
+                Ok(res) => {
+                    let preview_arc = Arc::new(res.preview_rgba.clone());
+                    self.vector_preview_tex = Some(ctx.load_texture(
+                        "vector_pro_preview",
+                        rgba_to_color_image(&preview_arc),
+                        TextureOptions::LINEAR,
+                    ));
+                    self.vector_preview_rgba = Some(preview_arc);
+                    self.vector_wireframe_rgba = None;
+                    self.vector_wireframe_tex = None;
+                    self.status_message = format!(
+                        "Vetor Pro pronto ({} ms): {} • {} cores • {} nós • {:.1} KB SVG",
+                        res.elapsed_ms,
+                        res.plan.detected_kind,
+                        res.color_count,
+                        res.node_count,
+                        res.svg_bytes as f64 / 1024.0
+                    );
+                    self.error_message = None;
+                    self.vector_result = Some(res);
+                    if self.vector_wireframe {
+                        self.refresh_vector_wireframe(ctx);
+                    }
+                }
+                Err(err) => {
+                    self.error_message = Some(format!("Erro na vetorização Pro: {}", err));
+                }
+            }
+        }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -3429,8 +3519,8 @@ impl eframe::App for StudioApp {
             .min_width(330.0)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
-                // 5-section tab bar
-                ui.columns(5, |cols| {
+                // 6-section tab bar
+                ui.columns(6, |cols| {
                     let tab_btn = |ui: &mut egui::Ui,
                                    active: bool,
                                    label: &str,
@@ -3504,6 +3594,22 @@ impl eframe::App for StudioApp {
                     }
                     if tab_btn(
                         &mut cols[4],
+                        self.active_tab == StudioTab::Vector,
+                        "Vetor",
+                        ui_theme::ACCENT_VECTOR,
+                    ) {
+                        self.recolor_eyedropper = false;
+                        self.sync_recolor_full();
+                        self.active_tab = StudioTab::Vector;
+                        if self.raw_original.is_some()
+                            && self.vector_result.is_none()
+                            && !self.vector_in_progress
+                        {
+                            self.trigger_vectorize_pro(ctx);
+                        }
+                    }
+                    if tab_btn(
+                        &mut cols[5],
                         self.active_tab == StudioTab::Export,
                         "Export",
                         ui_theme::ACCENT_GREEN,
@@ -3521,6 +3627,7 @@ impl eframe::App for StudioApp {
                         StudioTab::Recolor => self.render_recolor_tab(ui, ctx),
                         StudioTab::Ai => self.render_ai_tab(ui, ctx),
                         StudioTab::Pixel => self.render_pixel_tab(ui, ctx),
+                        StudioTab::Vector => self.render_vector_tab(ui, ctx),
                         StudioTab::Export => self.render_export_tab(ui, ctx),
                     }
                 });
@@ -4044,6 +4151,21 @@ impl eframe::App for StudioApp {
                                 .or_else(|| self.result_preview_rgba.clone());
                             (l, r)
                         }
+                        StudioTab::Vector => {
+                            let l = if self.vector_use_ai_source && self.ai_blended_rgba.is_some() {
+                                self.ai_blended_rgba.clone()
+                            } else {
+                                self.raw_original_preview.clone()
+                            };
+                            let r = if self.vector_wireframe {
+                                self.vector_wireframe_rgba
+                                    .clone()
+                                    .or_else(|| self.vector_preview_rgba.clone())
+                            } else {
+                                self.vector_preview_rgba.clone()
+                            };
+                            (l, r)
+                        }
                     };
                     let _ = self.prepare_proof_slot(
                         ctx,
@@ -4105,6 +4227,45 @@ impl eframe::App for StudioApp {
                             format!("Original{}", fmt_dims(base_dims)),
                             right_text,
                         )
+                    }
+                    StudioTab::Vector => {
+                        let use_ai = self.vector_use_ai_source && self.ai_blended_tex.is_some();
+                        let left_tex = if use_ai {
+                            self.ai_blended_tex.as_ref().or(self.raw_original_tex.as_ref())
+                        } else {
+                            self.raw_original_tex.as_ref()
+                        };
+                        let left_label = if use_ai {
+                            format!("Original IA{}", fmt_dims(ai_dims))
+                        } else {
+                            format!("Original{}", fmt_dims(orig_dims))
+                        };
+                        let right_tex = if self.vector_wireframe {
+                            self.vector_wireframe_tex
+                                .as_ref()
+                                .or(self.vector_preview_tex.as_ref())
+                        } else {
+                            self.vector_preview_tex.as_ref()
+                        };
+                        let right_label = if self.vector_in_progress {
+                            "Vetorizando (Melhor Caminho)...".to_string()
+                        } else if let Some(res) = &self.vector_result {
+                            let mode_tag = if self.vector_wireframe {
+                                "Contornos / Nós"
+                            } else {
+                                "Vetor Pro (Cúbico)"
+                            };
+                            format!(
+                                "{} • {} cores • {} nós • {:.1} KB",
+                                mode_tag,
+                                res.color_count,
+                                res.node_count,
+                                res.svg_bytes as f64 / 1024.0
+                            )
+                        } else {
+                            "Aguardando vetorização...".to_string()
+                        };
+                        (left_tex, right_tex.or(left_tex), left_label, right_label)
                     }
                     StudioTab::Pixel | StudioTab::Export => {
                         let input_tex = self.pixel_source_tex.as_ref().or(self.raw_original_tex.as_ref());
@@ -6294,6 +6455,452 @@ impl StudioApp {
             self.schedule_render();
         } else if !pointer_down && self.history_dirty {
             self.record_history_step(None);
+        }
+    }
+
+    fn trigger_vectorize_pro(&mut self, ctx: &egui::Context) {
+        self.sync_recolor_full();
+        let src_rgba: Option<RgbaImage> = if self.vector_use_ai_source && self.ai_raw_full.is_some()
+        {
+            self.current_ai_render_source().map(|s| {
+                let mut cache = None;
+                s.resolve(&mut cache).to_rgba8()
+            })
+        } else {
+            self.raw_original.as_ref().map(|img| img.to_rgba8())
+        };
+
+        let Some(src_img) = src_rgba else {
+            return;
+        };
+
+        self.vector_job_counter = self.vector_job_counter.wrapping_add(1);
+        let job_id = self.vector_job_counter;
+        self.vector_latest_job_id = job_id;
+        self.vector_in_progress = true;
+        self.status_message = "Analisando imagem e vetorizando (Melhor Caminho)...".to_string();
+
+        let opts = self.vector_opts;
+        let tx = self.vector_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                vectorize_pro(&src_img, opts).map_err(|e| e.to_string())
+            }))
+            .unwrap_or_else(|_| Err("Erro interno inesperado na vetorização Pro.".to_string()));
+            let _ = tx.send(VectorWorkerMsg { job_id, outcome });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn refresh_vector_wireframe(&mut self, ctx: &egui::Context) {
+        let Some(res) = &self.vector_result else {
+            return;
+        };
+        let (ww, wh) = res.work_dims;
+        let pw = res.preview_rgba.width();
+        let ph = res.preview_rgba.height();
+        if let Ok(wf) = render_cubic_layers_rgba(&res.layers, ww, wh, pw, ph, true) {
+            let arc = Arc::new(wf);
+            self.vector_wireframe_tex = Some(ctx.load_texture(
+                "vector_pro_wireframe",
+                rgba_to_color_image(&arc),
+                TextureOptions::LINEAR,
+            ));
+            self.vector_wireframe_rgba = Some(arc);
+        }
+    }
+
+    fn default_vector_stem(&self) -> String {
+        self.source_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("vetor")
+            .to_string()
+    }
+
+    fn save_vector_svg(&mut self) {
+        let Some(res) = &self.vector_result else {
+            return;
+        };
+        let stem = self.default_vector_stem();
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("SVG Vetorial", &["svg"])
+            .set_file_name(format!("{}_vetor.svg", stem));
+        if let Some(dir) = &self.quick_export_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.save_file() {
+            match std::fs::write(&path, res.svg.as_bytes()) {
+                Ok(_) => {
+                    self.status_message = format!("SVG salvo em {}", path.display());
+                    self.export_toast = Some(ExportToast {
+                        ok: true,
+                        title: "SVG Vetorial salvo!".to_string(),
+                        detail: format!(
+                            "{} • {} cores • {} nós • {:.1} KB",
+                            path.file_name().and_then(|n| n.to_str()).unwrap_or("vetor.svg"),
+                            res.color_count,
+                            res.node_count,
+                            res.svg_bytes as f64 / 1024.0
+                        ),
+                        primary_path: Some(path),
+                    });
+                }
+                Err(e) => {
+                    self.error_message = Some(format!("Erro ao salvar SVG: {}", e));
+                }
+            }
+        }
+    }
+
+    fn save_vector_pdf(&mut self) {
+        let Some(res) = &self.vector_result else {
+            return;
+        };
+        let stem = self.default_vector_stem();
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("PDF Vetorial", &["pdf"])
+            .set_file_name(format!("{}_vetor.pdf", stem));
+        if let Some(dir) = &self.quick_export_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.save_file() {
+            let pdf_bytes = build_vector_pro_pdf(res);
+            match std::fs::write(&path, &pdf_bytes) {
+                Ok(_) => {
+                    self.status_message = format!("PDF Vetorial salvo em {}", path.display());
+                    self.export_toast = Some(ExportToast {
+                        ok: true,
+                        title: "PDF Vetorial salvo!".to_string(),
+                        detail: format!(
+                            "{} • {:.1} KB",
+                            path.file_name().and_then(|n| n.to_str()).unwrap_or("vetor.pdf"),
+                            pdf_bytes.len() as f64 / 1024.0
+                        ),
+                        primary_path: Some(path),
+                    });
+                }
+                Err(e) => {
+                    self.error_message = Some(format!("Erro ao salvar PDF: {}", e));
+                }
+            }
+        }
+    }
+
+    fn copy_vector_svg_text(&mut self) {
+        let Some(res) = &self.vector_result else {
+            return;
+        };
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(res.svg.clone())) {
+            Ok(_) => {
+                self.status_message = format!(
+                    "Código SVG copiado ({:.1} KB) — cole direto no Illustrator, Figma ou editor!",
+                    res.svg_bytes as f64 / 1024.0
+                );
+            }
+            Err(e) => {
+                self.error_message = Some(format!("Erro ao copiar SVG: {}", e));
+            }
+        }
+    }
+
+    fn render_vector_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(
+            egui::RichText::new("Vetorizador Pro (Bézier Cúbica)")
+                .strong()
+                .size(14.0),
+        );
+        ui.label(
+            egui::RichText::new(
+                "Jogue qualquer imagem: o motor analisa o estilo, limpa ruído/halos AA e gera curvas cúbicas (C) sem frestas.",
+            )
+            .small()
+            .color(ui_theme::TEXT_MUTED),
+        );
+        ui.add_space(ui_theme::SPACE_SM);
+
+        if self.raw_original.is_none() {
+            ui_theme::info_card_frame().show(ui, |ui| {
+                ui.label(egui::RichText::new("Nenhuma imagem carregada").strong());
+                ui.label(
+                    egui::RichText::new("Arraste uma imagem para a janela, aperte Ctrl+V ou clique abaixo:")
+                        .small()
+                        .color(ui_theme::TEXT_MUTED),
+                );
+                ui.add_space(ui_theme::SPACE_SM);
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 34.0],
+                        egui::Button::new(
+                            egui::RichText::new("Abrir Imagem para Vetorizar...")
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ui_theme::ACCENT_VECTOR)
+                        .rounding(ui_theme::RADIUS_MD),
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Imagens", &["png", "jpg", "jpeg", "webp", "tif", "tiff"])
+                        .pick_file()
+                    {
+                        self.load_image_from_path(ctx, path);
+                    }
+                }
+            });
+            return;
+        }
+
+        let mut needs_retrace = false;
+
+        // Primary action / status
+        if self.vector_in_progress {
+            ui_theme::info_card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new("Calculando melhor caminho e ajustando curvas...")
+                            .strong(),
+                    );
+                });
+            });
+        } else if ui
+            .add_sized(
+                [ui.available_width(), 34.0],
+                egui::Button::new(
+                    egui::RichText::new("Vetorizar Agora (Melhor Caminho)")
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(ui_theme::ACCENT_VECTOR)
+                .rounding(ui_theme::RADIUS_MD),
+            )
+            .clicked()
+        {
+            needs_retrace = true;
+        }
+
+        ui.add_space(ui_theme::SPACE_SM);
+
+        // Auto diagnostic card
+        if let Some(res) = &self.vector_result {
+            ui_theme::info_card_frame().show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(format!("Caminho escolhido: {}", res.plan.detected_kind))
+                        .strong()
+                        .color(ui_theme::STATUS_OK),
+                );
+                ui.label(
+                    egui::RichText::new(&res.plan.summary)
+                        .small()
+                        .color(ui_theme::TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("Cores: {}", res.color_count)).small());
+                    ui.label(egui::RichText::new("•").small().color(ui_theme::TEXT_MUTED));
+                    ui.label(egui::RichText::new(format!("Formas: {}", res.path_count)).small());
+                    ui.label(egui::RichText::new("•").small().color(ui_theme::TEXT_MUTED));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Nós: {} ({}C / {}L)",
+                            res.node_count, res.cubic_count, res.line_count
+                        ))
+                        .small(),
+                    );
+                    ui.label(egui::RichText::new("•").small().color(ui_theme::TEXT_MUTED));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "SVG: {:.1} KB ({} ms)",
+                            res.svg_bytes as f64 / 1024.0,
+                            res.elapsed_ms
+                        ))
+                        .small(),
+                    );
+                });
+            });
+            ui.add_space(ui_theme::SPACE_SM);
+        }
+
+        // Preset & Options card
+        ui_theme::card_frame().show(ui, |ui| {
+            ui.label(egui::RichText::new("Caminho / Perfil").strong());
+            egui::ComboBox::from_id_salt("vector_preset_combo")
+                .width(ui.available_width())
+                .selected_text(self.vector_opts.preset.label())
+                .show_ui(ui, |ui| {
+                    for preset in VectorPreset::ALL {
+                        if ui
+                            .selectable_value(&mut self.vector_opts.preset, preset, preset.label())
+                            .changed()
+                        {
+                            needs_retrace = true;
+                        }
+                    }
+                });
+
+            ui.add_space(ui_theme::SPACE_SM);
+
+            // Colors: Auto or Manual
+            let mut auto_colors = self.vector_opts.colors.is_none();
+            if ui
+                .checkbox(&mut auto_colors, "Cores automáticas (recomendado)")
+                .changed()
+            {
+                if auto_colors {
+                    self.vector_opts.colors = None;
+                } else {
+                    let fallback = self
+                        .vector_result
+                        .as_ref()
+                        .map(|r| r.plan.resolved_colors)
+                        .unwrap_or(12);
+                    self.vector_opts.colors = Some(fallback);
+                }
+                needs_retrace = true;
+            }
+            if let Some(ref mut k) = self.vector_opts.colors {
+                let mut k_u32 = *k as u32;
+                let resp = ui.add(
+                    egui::Slider::new(&mut k_u32, 2..=64)
+                        .text("Qtd. de cores"),
+                );
+                if resp.changed() {
+                    *k = k_u32 as usize;
+                }
+                if resp.drag_stopped() || (resp.changed() && !ctx.input(|i| i.pointer.any_down())) {
+                    needs_retrace = true;
+                }
+            }
+
+            ui.add_space(ui_theme::SPACE_XS);
+
+            let prec_resp = ui.add(
+                egui::Slider::new(&mut self.vector_opts.curve_precision, 0.0..=1.0)
+                    .text("Precisão das curvas"),
+            );
+            if prec_resp.drag_stopped()
+                || (prec_resp.changed() && !ctx.input(|i| i.pointer.any_down()))
+            {
+                needs_retrace = true;
+            }
+
+            let corner_resp = ui.add(
+                egui::Slider::new(&mut self.vector_opts.corner_sharpness, 0.0..=1.0)
+                    .text("Cantos vivos"),
+            );
+            if corner_resp.drag_stopped()
+                || (corner_resp.changed() && !ctx.input(|i| i.pointer.any_down()))
+            {
+                needs_retrace = true;
+            }
+
+            let speckle_resp = ui.add(
+                egui::Slider::new(&mut self.vector_opts.speckle_cleanup, 0..=64)
+                    .text("Limpar ruído (0=Auto)"),
+            );
+            if speckle_resp.drag_stopped()
+                || (speckle_resp.changed() && !ctx.input(|i| i.pointer.any_down()))
+            {
+                needs_retrace = true;
+            }
+
+            ui.add_space(ui_theme::SPACE_XS);
+            if ui
+                .checkbox(
+                    &mut self.vector_opts.remove_background,
+                    "Remover fundo sólido das bordas (SVG transparente)",
+                )
+                .changed()
+            {
+                needs_retrace = true;
+            }
+
+            if self.ai_raw_full.is_some() {
+                if ui
+                    .checkbox(
+                        &mut self.vector_use_ai_source,
+                        "Usar imagem melhorada pela IA (HD)",
+                    )
+                    .changed()
+                {
+                    needs_retrace = true;
+                }
+            }
+
+            if ui
+                .checkbox(
+                    &mut self.vector_wireframe,
+                    "Ver contornos e nós (Wireframe)",
+                )
+                .changed()
+            {
+                if self.vector_wireframe && self.vector_wireframe_tex.is_none() {
+                    self.refresh_vector_wireframe(ctx);
+                }
+            }
+        });
+
+        ui.add_space(ui_theme::SPACE_SM);
+
+        // Direct Export Card
+        let has_vec = self.vector_result.is_some() && !self.vector_in_progress;
+        ui_theme::card_frame().show(ui, |ui| {
+            ui.label(egui::RichText::new("Exportar Vetor").strong());
+            ui.add_space(ui_theme::SPACE_XS);
+            ui.add_enabled_ui(has_vec, |ui| {
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 34.0],
+                        egui::Button::new(
+                            egui::RichText::new("Salvar SVG Vetorial (.svg)")
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ui_theme::ACCENT_GREEN)
+                        .rounding(ui_theme::RADIUS_MD),
+                    )
+                    .clicked()
+                {
+                    self.save_vector_svg();
+                }
+                ui.add_space(ui_theme::SPACE_XS);
+                ui.columns(2, |cols| {
+                    if cols[0]
+                        .add_sized(
+                            [cols[0].available_width(), 28.0],
+                            egui::Button::new("Salvar PDF Vetorial"),
+                        )
+                        .clicked()
+                    {
+                        self.save_vector_pdf();
+                    }
+                    if cols[1]
+                        .add_sized(
+                            [cols[1].available_width(), 28.0],
+                            egui::Button::new("Copiar SVG"),
+                        )
+                        .clicked()
+                    {
+                        self.copy_vector_svg_text();
+                    }
+                });
+            });
+        });
+
+        ui.add_space(ui_theme::SPACE_XS);
+        if ui.button("Restaurar Auto (Padrão)").clicked() {
+            self.vector_opts = VectorProOptions::default();
+            self.vector_wireframe = false;
+            needs_retrace = true;
+        }
+
+        if needs_retrace {
+            self.trigger_vectorize_pro(ctx);
         }
     }
 

@@ -5,6 +5,8 @@ pub mod recolor;
 pub mod svg;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod upscale_ai;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod vectorize;
 
 use cmyk::{encode_cmyk_tiff, load_dynamic_image_from_memory, ColorSpaceMode, CmykIntent, CmykOptions, CmykProfileSpec};
 
