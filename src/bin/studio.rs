@@ -54,11 +54,23 @@ mod ui_theme {
     pub const BG_CANVAS: Color32 = Color32::from_rgb(18, 20, 26);
     pub const BG_PANEL: Color32 = Color32::from_rgb(24, 26, 33);
     pub const CARD_BG: Color32 = Color32::from_rgb(30, 33, 42);
+    pub const CARD_ACTIVE_BG: Color32 = Color32::from_rgb(32, 42, 60);
     pub const CARD_STROKE: Color32 = Color32::from_rgb(52, 58, 74);
     pub const CARD_INFO_BG: Color32 = Color32::from_rgb(25, 34, 46);
     pub const CARD_INFO_STROKE: Color32 = Color32::from_rgb(54, 102, 138);
     pub const BTN_MUTED_BG: Color32 = Color32::from_rgb(38, 41, 50);
     pub const TEXT_MUTED: Color32 = Color32::from_rgb(175, 180, 192);
+
+    pub const BG_CANVAS_LIGHT: Color32 = Color32::from_rgb(232, 236, 242);
+    pub const BG_PANEL_LIGHT: Color32 = Color32::from_rgb(245, 246, 250);
+    pub const CARD_BG_LIGHT: Color32 = Color32::from_rgb(255, 255, 255);
+    pub const CARD_ACTIVE_BG_LIGHT: Color32 = Color32::from_rgb(232, 242, 255);
+    pub const CARD_ACTIVE_STROKE_LIGHT: Color32 = Color32::from_rgb(120, 168, 228);
+    pub const CARD_STROKE_LIGHT: Color32 = Color32::from_rgb(212, 218, 228);
+    pub const CARD_INFO_BG_LIGHT: Color32 = Color32::from_rgb(236, 244, 253);
+    pub const CARD_INFO_STROKE_LIGHT: Color32 = Color32::from_rgb(156, 192, 232);
+    pub const BTN_MUTED_BG_LIGHT: Color32 = Color32::from_rgb(226, 230, 238);
+    pub const TEXT_MUTED_LIGHT: Color32 = Color32::from_rgb(92, 100, 115);
 
     pub const ACCENT_TEAL: Color32 = Color32::from_rgb(32, 130, 145);
     pub const ACCENT_BLUE: Color32 = Color32::from_rgb(45, 105, 190);
@@ -73,41 +85,149 @@ mod ui_theme {
     pub const STATUS_WARN: Color32 = Color32::from_rgb(245, 195, 95);
     pub const STATUS_ERR: Color32 = Color32::from_rgb(240, 95, 95);
 
-    pub fn card_frame() -> egui::Frame {
+    pub fn is_dark(ui: &egui::Ui) -> bool {
+        ui.visuals().dark_mode
+    }
+
+    pub fn text_muted(ui: &egui::Ui) -> Color32 {
+        if is_dark(ui) { TEXT_MUTED } else { TEXT_MUTED_LIGHT }
+    }
+
+    pub fn status_ok(ui: &egui::Ui) -> Color32 {
+        if is_dark(ui) { STATUS_OK } else { Color32::from_rgb(22, 128, 66) }
+    }
+
+    pub fn status_warn(ui: &egui::Ui) -> Color32 {
+        if is_dark(ui) { STATUS_WARN } else { Color32::from_rgb(168, 102, 0) }
+    }
+
+    pub fn status_err(ui: &egui::Ui) -> Color32 {
+        if is_dark(ui) { STATUS_ERR } else { Color32::from_rgb(192, 42, 42) }
+    }
+
+    pub fn accent_link(ui: &egui::Ui) -> Color32 {
+        if is_dark(ui) {
+            Color32::from_rgb(145, 205, 255)
+        } else {
+            Color32::from_rgb(24, 96, 188)
+        }
+    }
+
+    pub fn tab_inactive_bg(ui: &egui::Ui) -> Color32 {
+        if is_dark(ui) {
+            Color32::from_rgb(38, 40, 48)
+        } else {
+            BTN_MUTED_BG_LIGHT
+        }
+    }
+
+    pub fn tab_inactive_text(ui: &egui::Ui) -> Color32 {
+        if is_dark(ui) {
+            Color32::from_rgb(185, 190, 200)
+        } else {
+            Color32::from_rgb(48, 54, 66)
+        }
+    }
+
+    pub fn card_frame(ui: &egui::Ui) -> egui::Frame {
+        let (fill, stroke) = if is_dark(ui) {
+            (CARD_BG, CARD_STROKE)
+        } else {
+            (CARD_BG_LIGHT, CARD_STROKE_LIGHT)
+        };
         egui::Frame::none()
-            .fill(CARD_BG)
-            .stroke(egui::Stroke::new(1.0, CARD_STROKE))
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, stroke))
             .rounding(RADIUS_MD)
             .inner_margin(SPACE_MD)
     }
 
-    pub fn info_card_frame() -> egui::Frame {
+    pub fn card_active_frame(ui: &egui::Ui) -> egui::Frame {
+        let (fill, stroke) = if is_dark(ui) {
+            (CARD_ACTIVE_BG, CARD_INFO_STROKE)
+        } else {
+            (CARD_ACTIVE_BG_LIGHT, CARD_ACTIVE_STROKE_LIGHT)
+        };
         egui::Frame::none()
-            .fill(CARD_INFO_BG)
-            .stroke(egui::Stroke::new(1.0, CARD_INFO_STROKE))
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, stroke))
+            .rounding(RADIUS_MD)
+            .inner_margin(SPACE_MD)
+    }
+
+    pub fn info_card_frame(ui: &egui::Ui) -> egui::Frame {
+        let (fill, stroke) = if is_dark(ui) {
+            (CARD_INFO_BG, CARD_INFO_STROKE)
+        } else {
+            (CARD_INFO_BG_LIGHT, CARD_INFO_STROKE_LIGHT)
+        };
+        egui::Frame::none()
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, stroke))
             .rounding(RADIUS_MD)
             .inner_margin(egui::Margin::symmetric(SPACE_MD, SPACE_SM))
     }
 
-    pub fn sub_bar_frame() -> egui::Frame {
+    pub fn sub_bar_frame(ui: &egui::Ui) -> egui::Frame {
+        let (fill, stroke) = if is_dark(ui) {
+            (BG_PANEL, CARD_STROKE)
+        } else {
+            (CARD_BG_LIGHT, CARD_STROKE_LIGHT)
+        };
         egui::Frame::none()
-            .fill(BG_PANEL)
-            .stroke(egui::Stroke::new(1.0, CARD_STROKE))
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, stroke))
             .rounding(RADIUS_MD)
             .inner_margin(egui::Margin::symmetric(SPACE_MD, SPACE_XS))
     }
 
+    pub fn warn_card_frame(ui: &egui::Ui) -> egui::Frame {
+        let (fill, stroke) = if is_dark(ui) {
+            (Color32::from_rgb(56, 38, 18), Color32::from_rgb(235, 165, 65))
+        } else {
+            (Color32::from_rgb(255, 245, 224), Color32::from_rgb(214, 148, 42))
+        };
+        egui::Frame::none()
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, stroke))
+            .rounding(RADIUS_MD)
+            .inner_margin(SPACE_MD)
+    }
+
+    pub fn err_banner_frame(ui: &egui::Ui) -> egui::Frame {
+        let fill = if is_dark(ui) {
+            Color32::from_rgb(75, 28, 32)
+        } else {
+            Color32::from_rgb(253, 232, 234)
+        };
+        egui::Frame::none()
+            .fill(fill)
+            .rounding(RADIUS_SM)
+            .inner_margin(egui::Margin::symmetric(SPACE_MD, SPACE_XS))
+    }
+
     pub fn apply(ctx: &egui::Context) {
-        let mut visuals = egui::Visuals::dark();
-        visuals.window_rounding = egui::Rounding::same(RADIUS_MD);
-        visuals.panel_fill = BG_PANEL;
-        visuals.window_fill = BG_PANEL;
-        visuals.extreme_bg_color = BG_CANVAS;
-        visuals.widgets.inactive.bg_fill = BTN_MUTED_BG;
-        visuals.widgets.inactive.rounding = egui::Rounding::same(RADIUS_SM);
-        visuals.widgets.hovered.rounding = egui::Rounding::same(RADIUS_SM);
-        visuals.widgets.active.rounding = egui::Rounding::same(RADIUS_SM);
-        ctx.set_visuals(visuals);
+        let mut dark = egui::Visuals::dark();
+        dark.window_rounding = egui::Rounding::same(RADIUS_MD);
+        dark.panel_fill = BG_PANEL;
+        dark.window_fill = BG_PANEL;
+        dark.extreme_bg_color = BG_CANVAS;
+        dark.widgets.inactive.bg_fill = BTN_MUTED_BG;
+        dark.widgets.inactive.rounding = egui::Rounding::same(RADIUS_SM);
+        dark.widgets.hovered.rounding = egui::Rounding::same(RADIUS_SM);
+        dark.widgets.active.rounding = egui::Rounding::same(RADIUS_SM);
+        ctx.set_visuals_of(egui::Theme::Dark, dark);
+
+        let mut light = egui::Visuals::light();
+        light.window_rounding = egui::Rounding::same(RADIUS_MD);
+        light.panel_fill = BG_PANEL_LIGHT;
+        light.window_fill = BG_PANEL_LIGHT;
+        light.extreme_bg_color = BG_CANVAS_LIGHT;
+        light.widgets.inactive.bg_fill = BTN_MUTED_BG_LIGHT;
+        light.widgets.inactive.rounding = egui::Rounding::same(RADIUS_SM);
+        light.widgets.hovered.rounding = egui::Rounding::same(RADIUS_SM);
+        light.widgets.active.rounding = egui::Rounding::same(RADIUS_SM);
+        ctx.set_visuals_of(egui::Theme::Light, light);
 
         let mut style = (*ctx.style()).clone();
         style.spacing.item_spacing = egui::vec2(SPACE_MD, SPACE_SM);
@@ -3529,12 +3649,12 @@ impl eframe::App for StudioApp {
                         let fill = if active {
                             accent
                         } else {
-                            Color32::from_rgb(38, 40, 48)
+                            ui_theme::tab_inactive_bg(ui)
                         };
                         let text_color = if active {
                             Color32::WHITE
                         } else {
-                            Color32::from_rgb(185, 190, 200)
+                            ui_theme::tab_inactive_text(ui)
                         };
                         ui.add_sized(
                             [ui.available_width(), 32.0],
@@ -3643,7 +3763,7 @@ impl eframe::App for StudioApp {
                         ui.add_space(ui_theme::SPACE_MD);
                         ui.label(
                             egui::RichText::new("ou clique em \"Abrir...\" (Ctrl+O) • Ctrl+V para colar")
-                                .color(ui_theme::TEXT_MUTED),
+                                .color(ui_theme::text_muted(ui)),
                         );
                     });
                 });
@@ -3652,7 +3772,7 @@ impl eframe::App for StudioApp {
 
             if !self.crop_mode {
                 let mut vp_style_changed = false;
-                ui_theme::sub_bar_frame().show(ui, |ui| {
+                ui_theme::sub_bar_frame(ui).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Estilo:");
                         vp_style_changed |= ui
@@ -3715,12 +3835,12 @@ impl eframe::App for StudioApp {
                             if let Some(slot) = self.soft_proof_slots.get(active_slot) {
                                 if slot.oog_pct < 0.05 {
                                     ui.colored_label(
-                                        ui_theme::STATUS_OK,
+                                        ui_theme::status_ok(ui),
                                         egui::RichText::new("100% no gamut").small(),
                                     );
                                 } else {
                                     ui.colored_label(
-                                        ui_theme::STATUS_WARN,
+                                        ui_theme::status_warn(ui),
                                         egui::RichText::new(format!("Fora gama: {:.1}%", slot.oog_pct)).small(),
                                     );
                                 }
@@ -3802,13 +3922,9 @@ impl eframe::App for StudioApp {
                 } else if self.soft_proof_enabled {
                     if let Some(err) = self.soft_proof_error.clone() {
                         ui.add_space(ui_theme::SPACE_XS);
-                        egui::Frame::none()
-                            .fill(Color32::from_rgb(75, 28, 32))
-                            .rounding(ui_theme::RADIUS_SM)
-                            .inner_margin(egui::Margin::symmetric(ui_theme::SPACE_MD, ui_theme::SPACE_XS))
-                            .show(ui, |ui| {
-                                ui.colored_label(ui_theme::STATUS_ERR, err);
-                            });
+                        ui_theme::err_banner_frame(ui).show(ui, |ui| {
+                            ui.colored_label(ui_theme::status_err(ui), err);
+                        });
                     }
                 }
                 ui.add_space(ui_theme::SPACE_XS);
@@ -4648,13 +4764,13 @@ impl StudioApp {
         if let Some((bw, bh)) = self.pattern_base_dims {
             let (tw, th) = self.pattern_estimated_tile_dims().unwrap_or((bw, bh));
             ui.add_space(ui_theme::SPACE_XS);
-            ui_theme::info_card_frame().show(ui, |ui| {
+            ui_theme::info_card_frame(ui).show(ui, |ui| {
                 ui.label(
                     egui::RichText::new(format!("Entrada (após recorte): {}×{} px", bw, bh)).small(),
                 );
                 if self.pattern_enabled && self.pattern.axis != PatternAxis::Off {
                     ui.colored_label(
-                        ui_theme::STATUS_OK,
+                        ui_theme::status_ok(ui),
                         egui::RichText::new(format!("Tile Pattern ativo: {}×{} px", tw, th))
                             .small()
                             .strong(),
@@ -4665,7 +4781,7 @@ impl StudioApp {
                             "Modo Normal: 1. IA e 2. Pixel recebem a foto sem alterações de Pattern.",
                         )
                         .small()
-                        .color(ui_theme::TEXT_MUTED),
+                        .color(ui_theme::text_muted(ui)),
                     );
                 }
             });
@@ -4978,7 +5094,7 @@ impl StudioApp {
                 "Substitui as cores principais mantendo 100% das texturas, sombras, aquarela e resolução original.",
             )
             .small()
-            .color(ui_theme::TEXT_MUTED),
+            .color(ui_theme::text_muted(ui)),
         );
 
         if self.recolor_base_preview.is_none() {
@@ -4990,7 +5106,7 @@ impl StudioApp {
         let mut changed = false;
 
         ui.add_space(6.0);
-        ui_theme::card_frame().show(ui, |ui| {
+        ui_theme::card_frame(ui).show(ui, |ui| {
             changed |= ui
                 .checkbox(&mut self.recolor.enabled, "Ativar recoloração (aplica em IA / Pixel / Export)")
                 .changed();
@@ -5042,7 +5158,7 @@ impl StudioApp {
         });
 
         ui.add_space(6.0);
-        ui_theme::card_frame().show(ui, |ui| {
+        ui_theme::card_frame(ui).show(ui, |ui| {
             ui.label(egui::RichText::new("Cores Principais da Arte").strong());
             ui.horizontal_wrapped(|ui| {
                 ui.add(
@@ -5079,7 +5195,7 @@ impl StudioApp {
             ui.label(
                 egui::RichText::new("Fundos neutros claros/escuros já vêm travados para não manchar o papel.")
                     .small()
-                    .color(ui_theme::TEXT_MUTED),
+                    .color(ui_theme::text_muted(ui)),
             );
             ui.add_space(4.0);
 
@@ -5121,7 +5237,7 @@ impl StudioApp {
                         egui::RichText::new(pct_label)
                             .monospace()
                             .small()
-                            .color(ui_theme::TEXT_MUTED),
+                            .color(ui_theme::text_muted(ui)),
                     );
 
                     let lock_label = if g.locked { "Travada" } else { "Livre" };
@@ -5157,7 +5273,7 @@ impl StudioApp {
         });
 
         ui.add_space(6.0);
-        ui_theme::card_frame().show(ui, |ui| {
+        ui_theme::card_frame(ui).show(ui, |ui| {
             ui.label(egui::RichText::new("Refino Suave (Oklab)").strong());
             let mut strength_pct = self.recolor.strength * 100.0;
             if ui
@@ -5192,12 +5308,12 @@ impl StudioApp {
         });
 
         ui.add_space(6.0);
-        ui_theme::card_frame().show(ui, |ui| {
+        ui_theme::card_frame(ui).show(ui, |ui| {
             ui.label(egui::RichText::new("Sanzo Wada — 348 Combinações").strong());
             ui.label(
                 egui::RichText::new("Clique em qualquer combinação para aplicar nas cores livres da arte:")
                     .small()
-                    .color(ui_theme::TEXT_MUTED),
+                    .color(ui_theme::text_muted(ui)),
             );
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.recolor_sanzo_filter, 0, "Todas (348)");
@@ -5276,17 +5392,12 @@ impl StudioApp {
                 "Melhora nitidez, remove ruído/compressão e amplia a foto antes de pixelizar ou salvar em HD.",
             )
             .small()
-            .color(Color32::from_rgb(175, 180, 190)),
+            .color(ui_theme::text_muted(ui)),
         );
 
         if let Some((ow, oh)) = self.raw_original.as_ref().map(|i| i.dimensions()) {
             ui.add_space(4.0);
-            egui::Frame::none()
-                .fill(Color32::from_rgb(26, 32, 44))
-                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(52, 72, 105)))
-                .rounding(6.0)
-                .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                .show(ui, |ui| {
+            ui_theme::info_card_frame(ui).show(ui, |ui| {
                     let loaded_dims = self.raw_loaded.as_ref().map(|i| i.dimensions());
                     if let Some((lw, lh)) = loaded_dims {
                         if (lw, lh) != (ow, oh) {
@@ -5305,7 +5416,7 @@ impl StudioApp {
                     }
                     if let Some((aw, ah)) = self.ai_raw_full.as_ref().map(|i| i.dimensions()) {
                         ui.colored_label(
-                            Color32::from_rgb(135, 225, 165),
+                            ui_theme::status_ok(ui),
                             egui::RichText::new(format!(
                                 "IA atual: {}×{} px ({}x)",
                                 aw, ah, self.ai_scale_factor
@@ -5329,7 +5440,7 @@ impl StudioApp {
                     };
                     if let Some(s) = self.estimated_model_scale() {
                         ui.colored_label(
-                            Color32::from_rgb(155, 205, 255),
+                            ui_theme::accent_link(ui),
                             egui::RichText::new(format!(
                                 "Próxima saída ({}): {}×{} → {}×{} px ({}x)",
                                 src_tag,
@@ -5357,7 +5468,7 @@ impl StudioApp {
         ui.label(egui::RichText::new("Modelo ONNX").strong());
         if self.ai_models.is_empty() {
             ui.colored_label(
-                Color32::from_rgb(240, 180, 90),
+                ui_theme::status_warn(ui),
                 "Nenhum .onnx encontrado em models\\",
             );
         } else {
@@ -5383,14 +5494,10 @@ impl StudioApp {
 
             if let Some(sel_path) = self.ai_models.get(self.selected_ai_model).cloned() {
                 if let Some(info) = find_curated_model_info(&sel_path) {
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(28, 34, 46))
-                        .rounding(5.0)
-                        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-                        .show(ui, |ui| {
+                    ui_theme::info_card_frame(ui).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.colored_label(
-                                    Color32::from_rgb(255, 215, 110),
+                                    ui_theme::status_warn(ui),
                                     egui::RichText::new(info.tier).small().strong(),
                                 );
                                 ui.label(egui::RichText::new(info.label).small().strong());
@@ -5398,7 +5505,7 @@ impl StudioApp {
                             ui.label(
                                 egui::RichText::new(info.description)
                                     .small()
-                                    .color(Color32::from_rgb(175, 182, 195)),
+                                    .color(ui_theme::text_muted(ui)),
                             );
                         });
                 }
@@ -5466,18 +5573,16 @@ impl StudioApp {
                     let cur_model_scale = self.ai_model_scales.get(&key).copied().flatten();
                     let is_active = installed_idx == Some(self.selected_ai_model);
 
-                    egui::Frame::none()
-                        .fill(if is_active {
-                            Color32::from_rgb(32, 42, 60)
-                        } else {
-                            Color32::from_rgb(26, 29, 36)
-                        })
-                        .rounding(5.0)
-                        .inner_margin(egui::Margin::symmetric(6.0, 5.0))
+                    let card = if is_active {
+                        ui_theme::card_active_frame(ui)
+                    } else {
+                        ui_theme::card_frame(ui)
+                    };
+                    card.inner_margin(egui::Margin::symmetric(6.0, 5.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.colored_label(
-                                    Color32::from_rgb(245, 205, 105),
+                                    ui_theme::status_warn(ui),
                                     egui::RichText::new(format!("{} • {}", m.tier, m.approx_size))
                                         .small()
                                         .strong(),
@@ -5502,7 +5607,7 @@ impl StudioApp {
                             let label_rt = if is_active {
                                 egui::RichText::new(m.label)
                                     .strong()
-                                    .color(Color32::from_rgb(145, 205, 255))
+                                    .color(ui_theme::accent_link(ui))
                             } else {
                                 egui::RichText::new(m.label).strong()
                             };
@@ -5510,7 +5615,7 @@ impl StudioApp {
                             ui.label(
                                 egui::RichText::new(m.description)
                                     .small()
-                                    .color(Color32::from_rgb(165, 172, 185)),
+                                    .color(ui_theme::text_muted(ui)),
                             );
                             if let Some(idx) = installed_idx {
                                 ui.horizontal(|ui| {
@@ -5610,14 +5715,9 @@ impl StudioApp {
                 let est_w = in_w.saturating_mul(mult_warn);
                 let est_h = in_h.saturating_mul(mult_warn);
                 let est_mp = (est_w as f64 * est_h as f64) / 1_000_000.0;
-                egui::Frame::none()
-                    .fill(Color32::from_rgb(56, 38, 18))
-                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(235, 165, 65)))
-                    .rounding(6.0)
-                    .inner_margin(8.0)
-                    .show(ui, |ui| {
+                ui_theme::warn_card_frame(ui).show(ui, |ui| {
                         ui.colored_label(
-                            Color32::from_rgb(255, 210, 120),
+                            ui_theme::status_warn(ui),
                             format!(
                                 "⚠ Atenção: a imagem IA atual já tem {}x{} px ({:.1} MP).\nEm {}x a saída irá para {}x{} px (~{:.0} MP — muito pesado na GPU!). Use 'Escala Final: 1x' ou um modelo 1x.",
                                 in_w, in_h, mp, mult_warn, est_w, est_h, est_mp
@@ -5687,11 +5787,11 @@ impl StudioApp {
                     "Rode a IA acima para liberar a mistura Antes/Depois e ajustes de luz/cor em tempo real!",
                 )
                 .small()
-                .color(Color32::from_rgb(160, 165, 175)),
+                .color(ui_theme::text_muted(ui)),
             );
         } else {
             if let Some(info) = &self.ai_last_info {
-                ui.colored_label(Color32::from_rgb(135, 225, 165), format!("✔ {}", info));
+                ui.colored_label(ui_theme::status_ok(ui), format!("✔ {}", info));
             }
 
             let mut ai_adjust_changed = false;
@@ -5909,9 +6009,7 @@ impl StudioApp {
         });
 
         if self.params.output_style == SvgStyle::SmoothCurves {
-            egui::Frame::none()
-                .fill(Color32::from_rgb(28, 31, 40))
-                .rounding(6.0)
+            ui_theme::card_frame(ui)
                 .inner_margin(6.0)
                 .show(ui, |ui| {
                     ui.label(
@@ -5939,7 +6037,7 @@ impl StudioApp {
                         ui.label(
                             egui::RichText::new(format!("Nós vetoriais atuais: {}", nodes))
                                 .small()
-                                .color(Color32::from_rgb(155, 195, 240)),
+                                .color(ui_theme::accent_link(ui)),
                         );
                     }
                 });
@@ -6388,9 +6486,7 @@ impl StudioApp {
                 if let Some(&orig_rgb) = self.latest_palette.get(sel_idx) {
                     let mut rgb = orig_rgb;
                     let can_remove = self.latest_palette.len() > 2;
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(30, 33, 42))
-                        .rounding(6.0)
+                    ui_theme::card_frame(ui)
                         .inner_margin(6.0)
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
@@ -6618,17 +6714,17 @@ impl StudioApp {
                 "Jogue qualquer imagem: o motor analisa o estilo, limpa ruído/halos AA e gera curvas cúbicas (C) sem frestas.",
             )
             .small()
-            .color(ui_theme::TEXT_MUTED),
+            .color(ui_theme::text_muted(ui)),
         );
         ui.add_space(ui_theme::SPACE_SM);
 
         if self.raw_original.is_none() {
-            ui_theme::info_card_frame().show(ui, |ui| {
+            ui_theme::info_card_frame(ui).show(ui, |ui| {
                 ui.label(egui::RichText::new("Nenhuma imagem carregada").strong());
                 ui.label(
                     egui::RichText::new("Arraste uma imagem para a janela, aperte Ctrl+V ou clique abaixo:")
                         .small()
-                        .color(ui_theme::TEXT_MUTED),
+                        .color(ui_theme::text_muted(ui)),
                 );
                 ui.add_space(ui_theme::SPACE_SM);
                 if ui
@@ -6659,7 +6755,7 @@ impl StudioApp {
 
         // Primary action / status
         if self.vector_in_progress {
-            ui_theme::info_card_frame().show(ui, |ui| {
+            ui_theme::info_card_frame(ui).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
@@ -6688,23 +6784,23 @@ impl StudioApp {
 
         // Auto diagnostic card
         if let Some(res) = &self.vector_result {
-            ui_theme::info_card_frame().show(ui, |ui| {
+            ui_theme::info_card_frame(ui).show(ui, |ui| {
                 ui.label(
                     egui::RichText::new(format!("Caminho escolhido: {}", res.plan.detected_kind))
                         .strong()
-                        .color(ui_theme::STATUS_OK),
+                        .color(ui_theme::status_ok(ui)),
                 );
                 ui.label(
                     egui::RichText::new(&res.plan.summary)
                         .small()
-                        .color(ui_theme::TEXT_MUTED),
+                        .color(ui_theme::text_muted(ui)),
                 );
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(format!("Cores: {}", res.color_count)).small());
-                    ui.label(egui::RichText::new("•").small().color(ui_theme::TEXT_MUTED));
+                    ui.label(egui::RichText::new("•").small().color(ui_theme::text_muted(ui)));
                     ui.label(egui::RichText::new(format!("Formas: {}", res.path_count)).small());
-                    ui.label(egui::RichText::new("•").small().color(ui_theme::TEXT_MUTED));
+                    ui.label(egui::RichText::new("•").small().color(ui_theme::text_muted(ui)));
                     ui.label(
                         egui::RichText::new(format!(
                             "Nós: {} ({}C / {}L)",
@@ -6712,7 +6808,7 @@ impl StudioApp {
                         ))
                         .small(),
                     );
-                    ui.label(egui::RichText::new("•").small().color(ui_theme::TEXT_MUTED));
+                    ui.label(egui::RichText::new("•").small().color(ui_theme::text_muted(ui)));
                     ui.label(
                         egui::RichText::new(format!(
                             "SVG: {:.1} KB ({} ms)",
@@ -6727,7 +6823,7 @@ impl StudioApp {
         }
 
         // Preset & Options card
-        ui_theme::card_frame().show(ui, |ui| {
+        ui_theme::card_frame(ui).show(ui, |ui| {
             ui.label(egui::RichText::new("Caminho / Perfil").strong());
             egui::ComboBox::from_id_salt("vector_preset_combo")
                 .width(ui.available_width())
@@ -6849,7 +6945,7 @@ impl StudioApp {
 
         // Direct Export Card
         let has_vec = self.vector_result.is_some() && !self.vector_in_progress;
-        ui_theme::card_frame().show(ui, |ui| {
+        ui_theme::card_frame(ui).show(ui, |ui| {
             ui.label(egui::RichText::new("Exportar Vetor").strong());
             ui.add_space(ui_theme::SPACE_XS);
             ui.add_enabled_ui(has_vec, |ui| {
@@ -6924,7 +7020,7 @@ impl StudioApp {
 
         ui.separator();
         let mut cmyk_changed = false;
-        ui_theme::card_frame().show(ui, |ui| {
+        ui_theme::card_frame(ui).show(ui, |ui| {
             ui.label(egui::RichText::new("Cor e Impressão CMYK (TIFF ICC)").strong());
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Espaço do TIFF:");
@@ -7102,13 +7198,13 @@ impl StudioApp {
                     ui.selectable_value(&mut self.export_tile_repeat, ExportTileRepeat::Grid3x3, "3×3");
                 });
                 ui.add_space(ui_theme::SPACE_XS);
-                ui_theme::card_frame().show(ui, |ui| {
+                ui_theme::card_frame(ui).show(ui, |ui| {
                     if let Some(line) = src_line {
                         ui.label(line);
                     }
                     ui.label(format!("Grade base: {}×{} px ({} cores)", gw, gh, self.latest_palette.len()));
                     ui.colored_label(
-                        ui_theme::STATUS_OK,
+                        ui_theme::status_ok(ui),
                         egui::RichText::new(format!(
                             "Arquivo PNG/TIFF/JPG ({}x): {}×{} px",
                             self.export_scale, out_w, out_h
@@ -7197,12 +7293,12 @@ impl StudioApp {
             if let Some(ai_full) = &self.ai_raw_full {
                 let (aw, ah) = ai_full.dimensions();
                 let (rx, ry) = self.export_tile_repeat.dims();
-                ui_theme::card_frame().show(ui, |ui| {
+                ui_theme::card_frame(ui).show(ui, |ui| {
                     if let Some((ow, oh)) = self.raw_original.as_ref().map(|i| i.dimensions()) {
                         ui.label(format!("Original ativa: {}×{} px", ow, oh));
                     }
                     ui.colored_label(
-                        ui_theme::STATUS_OK,
+                        ui_theme::status_ok(ui),
                         egui::RichText::new(format!(
                             "Foto IA final: {}×{} px ({}x)",
                             aw * rx,
