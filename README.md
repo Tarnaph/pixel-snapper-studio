@@ -1,6 +1,6 @@
 # Pixel Snapper Studio
 
-Aplicativo desktop (**GUI em `eframe`/`egui`**) e ferramenta **CLI** em Rust para super-resolução com **IA ONNX** (DirectML GPU / CPU), criação de **patterns contínuos (*seamless*)**, reconstrução em **Pixel Art / Vetorização Suave HD**, e exportação profissional com **gerenciamento de cores ICC (RGB & CMYK para gráfica)**.
+Aplicativo desktop (**GUI em `eframe`/`egui`**) e ferramenta **CLI** em Rust para **super-resolução e remoção de fundo com IA ONNX** (DirectML GPU / CPU), criação de **patterns contínuos (*seamless*)**, **recoloração HD (Sanzo Wada)**, **Pixel Art / Vetorização Pro (Bézier)**, **projetos salvos `.pss` com histórico completo** e exportação profissional com **gerenciamento de cores ICC (RGB & CMYK para gráfica)**.
 
 ---
 
@@ -11,30 +11,32 @@ Aplicativo desktop (**GUI em `eframe`/`egui`**) e ferramenta **CLI** em Rust par
 - Métodos: **Costura Inteligente (`SmartQuilt`)**, **Fusão Suave (`CrossBlend`)**, **Espelho (`Mirror`)**, **Tijolo (`BrickH`)**, **Meio-Passo (`HalfDropV`)** e **Só Quadrantes (`OffsetOnly`)**.
 - Equalização de iluminação, troca rápida de quadrantes `50%` e preview ao vivo lado a lado (**Tile + Mosaico Repetido**).
 
-### 1. Super-Resolução com IA (ONNX + GPU DirectML / CPU)
-- Processamento por blocos (*tiles*) configuráveis (`128`–`512 px`) com sobreposição (*overlap*) suave para eliminar costuras.
-- Descoberta automática de modelos `.onnx` na pasta `models/` (ao lado do executável ou em `%LOCALAPPDATA%\PixelSnapperStudio\models`) e download integrado de modelos curados (`ClearReality V1`, `UltraSharp V2`, `PurePhoto`, `Remacri`, `RealESRGAN`, `Upscayl Digital Art`).
-- Ajustes pós-IA em tempo real: força de mistura com o original, nitidez extra, brilho, contraste e saturação.
+### 1. Cores (Recoloração HD & Paletas Sanzo Wada)
+- Extração perceptual de grupos de cores com proteção automática de fundos claros/papel, conta-gotas direto na imagem e presets das combinações de cores **Sanzo Wada**.
 
-### 2. Pixel, Foto & Vetorização Suave HD
-- **Modo Foto → Pixel Art**: quantização perceptual em **Oklab**, dithering (`Bayer 2×2 / 4×4 / 8×8`, `Floyd-Steinberg`), limpeza de ruído (*despeckle*), paletas fixas retrô ou edição livre de paleta.
-- **Modo Snapper**: detecção automática de grade para corrigir pixel art desalinhada.
-- **Dois estilos de saída**: **Pixel Quadrado** (nítido, sem limite de resolução em PNG/TIFF) ou **Curvas Suaves (HD)** (contornos bezier com suavização e simplificação RDP).
+### 2. IA (HD): Super-Resolução & Remoção de Fundo (ONNX + GPU DirectML / CPU)
+- **Super-Resolução:** processamento por blocos (*tiles*) configuráveis (`128`–`512 px`) com sobreposição suave, descoberta automática de modelos `.onnx` em `models/` (ou `%LOCALAPPDATA%\PixelSnapperStudio\models`) e download integrado em 1 clique (`Nomos2 HQ`, `NMKD Siax`, `ClearReality V1`, `UltraSharp V2`, `PurePhoto`, `Remacri`, `RealESRGAN`, `Upscayl Digital Art`). Ajustes pós-IA ao vivo: força de mistura, nitidez, brilho, contraste e saturação.
+- **Remoção de Fundo com IA:** download em 1 clique de modelos curados (**BiRefNet Lite**, **RMBG 1.4**, **BiRefNet Full**), recorte em resolução cheia e ajuste fino das bordas ao vivo em **HD 1:1** (*Encolher/Expandir*, *Feather*, *Corte Firme*, *Descontaminar Borda*, *Inverter máscara*) com fundo de preview configurável e exportação direta em PNG transparente.
 
-### 3. Exportação, Lote (Batch) & CMYK ICC
-- Formatos suportados para entrada e saída: **PNG**, **JPEG**, **WebP** (leitura), **SVG**, **PDF vetorial** e **TIFF lossless**.
+### 3. Pixel Art & Vetorização Pro (Curvas Bézier)
+- **Modo Foto → Pixel Art & Snapper:** quantização perceptual em **Oklab**, dithering (`Bayer 2×2 / 4×4 / 8×8`, `Floyd-Steinberg`), limpeza de ruído (*despeckle*), paletas retrô ou edição livre de paleta, e detecção automática de grade para corrigir pixel art desalinhada.
+- **Vetorização Pro:** traçado em curvas Bézier cúbicas com detecção automática e presets (*Logo/Flat*, *Ilustração*, *Line Art*, *Foto/Poster*), preview wireframe e exportação **SVG / PDF**.
+
+### 4. Projetos `.pss`, Fluxo Não Destrutivo, Lote & CMYK ICC
+- **Salvar & Reabrir Projetos (`.pss`):** botão **Salvar Projeto** (`Ctrl+Shift+S`) empacota em um único arquivo `.pss` a imagem original (inclusive colada via `Ctrl+V`), **todas as etapas do Histórico Não Destrutivo**, **todas as versões de IA geradas**, a máscara do **Remover Fundo** e todos os ajustes de todas as abas. Reabre via **Abrir...** (`Ctrl+O`) ou **Arrastar e Soltar**.
+- **Formatos suportados:** **PNG**, **JPEG**, **WebP** (leitura), **SVG**, **PDF vetorial**, **TIFF lossless** e **Projetos `.pss`**.
 - **Exportação TIFF CMYK (`CMYK8 LZW`, `300 DPI`)** com perfil ICC embutido (tag `34675`) via motor puro em Rust (`moxcms`):
   - Perfis oficiais integrados: **FOGRA39 (`ISO Coated v2 300%`)** e **SWOP v2 (`CGATS001`)**, além de suporte a arquivos **`.icc` / `.icm`** personalizados com validação imediata.
   - Conversão em **Colorimétrico Relativo + BPC** (*Black Point Compensation*) ou **Perceptual**, com achatamento de transparência na cor do papel.
   - Leitura nativa de arquivos **TIFF CMYK** no Studio, Lote e CLI.
-- **Soft-Proofing CMYK em tempo real**: simulação na tela das cores impressas e destaque visual de áreas **Fora de Gama** (*Out-of-Gamut*).
-- **Fluxo não destrutivo**: histórico completo (`Ctrl+Z`/`Ctrl+Y`), comparação instantânea **A/B (`B`)**, visualização da **1ª Foto (`F`)**, `Ctrl+V` / `Ctrl+C`, recorte, rotação `90°`, repetição de tile (`1×1`, `2×2`, `3×3`) e processamento em **Lote**.
+- **Soft-Proofing CMYK em tempo real:** simulação na tela das cores impressas e destaque visual de áreas **Fora de Gama** (*Out-of-Gamut*).
+- **Fluxo completo no Studio:** tema automático **Claro / Escuro**, visualizador **HD 1:1 (até 4096 px)**, histórico não destrutivo (`Ctrl+Z`/`Ctrl+Y`), comparação **A/B (`B`)**, **1ª Foto (`F`)**, `Ctrl+V`/`Ctrl+C`, recorte, rotação `90°`, repetição de tile (`1×1`, `2×2`, `3×3`) e processamento em **Lote**.
 
 ---
 
 ## Instalação (Windows)
 
-Baixe o instalador na página de [Releases](https://github.com/Tarnaph/pixel-snapper-studio/releases) (`PixelSnapperStudio-Setup-1.1.0.exe`), que instala o **Pixel Snapper Studio**, o **CLI**, `DirectML.dll` e os modelos `.onnx` configurados.
+Baixe o instalador na página de [Releases](https://github.com/Tarnaph/pixel-snapper-studio/releases) (`PixelSnapperStudio-Setup-1.2.0.exe`), que instala o **Pixel Snapper Studio**, o **CLI**, `DirectML.dll` e os modelos `.onnx` configurados.
 
 ---
 

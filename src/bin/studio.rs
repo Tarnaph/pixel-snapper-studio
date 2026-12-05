@@ -1079,6 +1079,691 @@ fn save_user_presets(presets: &[StudioPreset]) {
     let _ = std::fs::write(studio_presets_path(), lines.join("\n"));
 }
 
+const PSS_MAGIC: &[u8; 4] = b"PSS1";
+
+struct ProjectPayload {
+    source_name: String,
+    active_tab: StudioTab,
+    ai_sub_tab: AiSubTab,
+    export_scale: u32,
+    jpeg_quality: u8,
+    export_tile_repeat: ExportTileRepeat,
+    color_space_mode: ColorSpaceMode,
+    cmyk_options: CmykOptions,
+    use_ai_for_pixel: bool,
+    vector_use_ai_source: bool,
+    vector_opts: VectorProOptions,
+    recolor: RecolorParams,
+    recolor_k: usize,
+    bg_refine: BgRefineParams,
+    bg_backdrop: BgPreviewBackdrop,
+    bg_last_info: Option<String>,
+    bg_source_kind: String,
+    current_ai_version_id: Option<u64>,
+    next_ai_version_id: u64,
+    current_snap: StudioSnapshot,
+    history: Vec<HistoryEntry>,
+    history_cursor: usize,
+    source_img: DynamicImage,
+    ai_versions: Vec<(u64, u32, u32, String, String, RgbaImage)>,
+    bg_mask: Option<GrayImage>,
+    bg_custom_src: Option<RgbaImage>,
+}
+
+fn sanitize_field(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
+fn serialize_pattern_axis(a: PatternAxis) -> &'static str {
+    match a {
+        PatternAxis::Off => "off",
+        PatternAxis::Horizontal => "h",
+        PatternAxis::Vertical => "v",
+        PatternAxis::Both => "both",
+    }
+}
+
+fn parse_pattern_axis(s: &str) -> PatternAxis {
+    match s {
+        "h" => PatternAxis::Horizontal,
+        "v" => PatternAxis::Vertical,
+        "both" => PatternAxis::Both,
+        _ => PatternAxis::Off,
+    }
+}
+
+fn serialize_pattern_method(m: PatternMethod) -> &'static str {
+    match m {
+        PatternMethod::SmartQuilt => "quilt",
+        PatternMethod::CrossBlend => "blend",
+        PatternMethod::Mirror => "mirror",
+        PatternMethod::BrickH => "brick_h",
+        PatternMethod::HalfDropV => "half_v",
+        PatternMethod::OffsetOnly => "offset",
+    }
+}
+
+fn parse_pattern_method(s: &str) -> PatternMethod {
+    match s {
+        "blend" => PatternMethod::CrossBlend,
+        "mirror" => PatternMethod::Mirror,
+        "brick_h" => PatternMethod::BrickH,
+        "half_v" => PatternMethod::HalfDropV,
+        "offset" => PatternMethod::OffsetOnly,
+        _ => PatternMethod::SmartQuilt,
+    }
+}
+
+fn serialize_snapshot(snap: &StudioSnapshot) -> String {
+    let r = &snap.params;
+    let t = &snap.ai_tone;
+    let p = &snap.pattern;
+    let crop = match snap.crop_norm {
+        Some([x0, y0, x1, y1]) => format!("{},{},{},{}", x0, y0, x1, y1),
+        None => "none".to_string(),
+    };
+    let ai_id = snap
+        .ai_version_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        if r.mode == AppMode::Snapper { "snapper" } else { "photo" },
+        r.target_size,
+        r.k_colors,
+        if r.unlimited_colors { "1" } else { "0" },
+        serialize_dither(r.dither),
+        r.dither_strength,
+        r.smooth,
+        r.contrast,
+        r.saturation,
+        r.sharpness,
+        r.despeckle,
+        r.pixel_size_override,
+        if r.use_pixel_size_override { "1" } else { "0" },
+        sanitize_field(&r.palette_hex),
+        if r.use_custom_palette { "1" } else { "0" },
+        if r.output_style == SvgStyle::SmoothCurves { "smooth" } else { "ortho" },
+        r.vector_smooth_passes,
+        r.vector_simplify,
+        t.strength,
+        t.sharpen,
+        t.brightness,
+        t.contrast,
+        t.saturation,
+        snap.transform_rot90,
+        crop,
+        serialize_pattern_axis(p.axis),
+        serialize_pattern_method(p.method),
+        p.offset_x_pct,
+        p.offset_y_pct,
+        p.seam_blend,
+        p.light_equalize,
+        if snap.pattern_enabled { "1" } else { "0" },
+        ai_id,
+    )
+}
+
+fn parse_snapshot(cols: &[&str]) -> Option<StudioSnapshot> {
+    if cols.len() < 33 {
+        return None;
+    }
+    let crop_norm = if cols[24] == "none" {
+        None
+    } else {
+        let parts: Vec<f32> = cols[24].split(',').filter_map(|s| s.parse().ok()).collect();
+        if parts.len() == 4 {
+            Some([parts[0], parts[1], parts[2], parts[3]])
+        } else {
+            None
+        }
+    };
+    let ai_version_id = if cols[32] == "none" {
+        None
+    } else {
+        cols[32].parse::<u64>().ok()
+    };
+    Some(StudioSnapshot {
+        params: RenderParams {
+            mode: if cols[0] == "snapper" { AppMode::Snapper } else { AppMode::Photo },
+            target_size: cols[1].parse().unwrap_or(140),
+            k_colors: cols[2].parse().unwrap_or(24),
+            unlimited_colors: cols[3] == "1",
+            dither: parse_dither(cols[4]),
+            dither_strength: cols[5].parse().unwrap_or(0.3),
+            smooth: cols[6].parse().unwrap_or(0.2),
+            contrast: cols[7].parse().unwrap_or(1.08),
+            saturation: cols[8].parse().unwrap_or(1.12),
+            sharpness: cols[9].parse().unwrap_or(0.4),
+            despeckle: cols[10].parse().unwrap_or(0),
+            pixel_size_override: cols[11].parse().unwrap_or(8.0),
+            use_pixel_size_override: cols[12] == "1",
+            palette_hex: cols[13].to_string(),
+            use_custom_palette: cols[14] == "1",
+            output_style: if cols[15] == "smooth" { SvgStyle::SmoothCurves } else { SvgStyle::Orthogonal },
+            vector_smooth_passes: cols[16].parse().unwrap_or(1),
+            vector_simplify: cols[17].parse().unwrap_or(0.0),
+        },
+        ai_tone: AiToneParams {
+            strength: cols[18].parse().unwrap_or(1.0),
+            sharpen: cols[19].parse().unwrap_or(0.0),
+            brightness: cols[20].parse().unwrap_or(0.0),
+            contrast: cols[21].parse().unwrap_or(1.0),
+            saturation: cols[22].parse().unwrap_or(1.0),
+        },
+        transform_rot90: cols[23].parse::<u8>().unwrap_or(0) % 4,
+        crop_norm,
+        pattern: PatternParams {
+            axis: parse_pattern_axis(cols[25]),
+            method: parse_pattern_method(cols[26]),
+            offset_x_pct: cols[27].parse().unwrap_or(0.0),
+            offset_y_pct: cols[28].parse().unwrap_or(0.0),
+            seam_blend: cols[29].parse().unwrap_or(0.18),
+            light_equalize: cols[30].parse().unwrap_or(0.35),
+        },
+        pattern_enabled: cols[31] == "1",
+        ai_version_id,
+    })
+}
+
+fn encode_png_bytes(img: &DynamicImage) -> Result<Vec<u8>, String> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png)
+        .map_err(|e| format!("Falha ao codificar PNG: {}", e))?;
+    Ok(buf.into_inner())
+}
+
+fn pack_pss_entries(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(PSS_MAGIC);
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (name, data) in entries {
+        let nb = name.as_bytes();
+        out.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+        out.extend_from_slice(nb);
+        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+fn unpack_pss_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
+    if bytes.len() < 8 || &bytes[0..4] != PSS_MAGIC {
+        return Err("Arquivo .pss inválido ou corrompido (cabeçalho desconhecido).".to_string());
+    }
+    let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    if count > 1024 {
+        return Err("Arquivo .pss inválido (excesso de entradas).".to_string());
+    }
+    let mut pos = 8usize;
+    let mut map = HashMap::with_capacity(count);
+    for _ in 0..count {
+        if pos + 4 > bytes.len() {
+            return Err("Arquivo .pss truncado.".to_string());
+        }
+        let nlen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + nlen + 8 > bytes.len() {
+            return Err("Arquivo .pss truncado.".to_string());
+        }
+        let name = std::str::from_utf8(&bytes[pos..pos + nlen])
+            .map_err(|_| "Nome de entrada UTF-8 inválido no .pss.".to_string())?
+            .to_string();
+        pos += nlen;
+        let dlen = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if pos + dlen > bytes.len() {
+            return Err("Arquivo .pss truncado nos dados.".to_string());
+        }
+        map.insert(name, bytes[pos..pos + dlen].to_vec());
+        pos += dlen;
+    }
+    Ok(map)
+}
+
+fn serialize_project_payload(p: &ProjectPayload) -> Result<Vec<u8>, String> {
+    let mut meta = Vec::new();
+    meta.push(format!("source_name={}", sanitize_field(&p.source_name)));
+    meta.push(format!(
+        "active_tab={}",
+        match p.active_tab {
+            StudioTab::Pattern => "pattern",
+            StudioTab::Recolor => "recolor",
+            StudioTab::Ai => "ai",
+            StudioTab::Pixel => "pixel",
+            StudioTab::Vector => "vector",
+            StudioTab::Export => "export",
+        }
+    ));
+    meta.push(format!(
+        "ai_sub_tab={}",
+        match p.ai_sub_tab {
+            AiSubTab::Upscale => "upscale",
+            AiSubTab::RemoveBg => "remove_bg",
+        }
+    ));
+    meta.push(format!("export_scale={}", p.export_scale));
+    meta.push(format!("jpeg_quality={}", p.jpeg_quality));
+    meta.push(format!(
+        "export_tile_repeat={}",
+        match p.export_tile_repeat {
+            ExportTileRepeat::Single1x1 => "1x1",
+            ExportTileRepeat::Grid2x2 => "2x2",
+            ExportTileRepeat::Grid3x3 => "3x3",
+        }
+    ));
+    meta.push(format!(
+        "color_space_mode={}",
+        match p.color_space_mode {
+            ColorSpaceMode::Rgb => "rgb",
+            ColorSpaceMode::Cmyk => "cmyk",
+        }
+    ));
+    meta.push(format!(
+        "cmyk_profile={}",
+        match &p.cmyk_options.profile {
+            CmykProfileSpec::Fogra39 => "fogra39".to_string(),
+            CmykProfileSpec::SwopV2 => "swop".to_string(),
+            CmykProfileSpec::CustomPath(cp) => sanitize_field(cp),
+        }
+    ));
+    meta.push(format!(
+        "cmyk_intent={}",
+        match p.cmyk_options.intent {
+            CmykIntent::RelativeColorimetric => "relative",
+            CmykIntent::Perceptual => "perceptual",
+        }
+    ));
+    meta.push(format!("cmyk_bpc={}", if p.cmyk_options.black_point_compensation { "1" } else { "0" }));
+    meta.push(format!(
+        "cmyk_paper={:02x}{:02x}{:02x}",
+        p.cmyk_options.paper_color[0], p.cmyk_options.paper_color[1], p.cmyk_options.paper_color[2]
+    ));
+    meta.push(format!("use_ai_for_pixel={}", if p.use_ai_for_pixel { "1" } else { "0" }));
+    meta.push(format!("vector_use_ai_source={}", if p.vector_use_ai_source { "1" } else { "0" }));
+    let vo = &p.vector_opts;
+    let v_preset = match vo.preset {
+        VectorPreset::Auto => "auto",
+        VectorPreset::LogoFlat => "logo",
+        VectorPreset::Illustration => "illustration",
+        VectorPreset::LineArt => "lineart",
+        VectorPreset::PhotoPoster => "poster",
+    };
+    let v_colors = vo.colors.map(|c| c.to_string()).unwrap_or_else(|| "auto".to_string());
+    meta.push(format!(
+        "vector_opts={},{},{},{},{},{}",
+        v_preset,
+        v_colors,
+        vo.curve_precision,
+        vo.corner_sharpness,
+        vo.speckle_cleanup,
+        if vo.remove_background { "1" } else { "0" }
+    ));
+    meta.push(format!(
+        "recolor={},{},{},{},{}",
+        if p.recolor.enabled { "1" } else { "0" },
+        p.recolor.strength,
+        p.recolor.lightness_follow,
+        p.recolor.softness,
+        p.recolor_k
+    ));
+    for g in &p.recolor.groups {
+        meta.push(format!(
+            "recolor_group={:02x}{:02x}{:02x},{:02x}{:02x}{:02x},{},{},{}",
+            g.src[0], g.src[1], g.src[2],
+            g.dst[0], g.dst[1], g.dst[2],
+            if g.locked { "1" } else { "0" },
+            g.area_pct,
+            if g.manual { "1" } else { "0" }
+        ));
+    }
+    meta.push(format!(
+        "bg_refine={},{},{},{},{}",
+        p.bg_refine.edge_shift,
+        p.bg_refine.feather,
+        p.bg_refine.contrast,
+        p.bg_refine.defringe,
+        if p.bg_refine.invert { "1" } else { "0" }
+    ));
+    meta.push(format!(
+        "bg_backdrop={}",
+        match p.bg_backdrop {
+            BgPreviewBackdrop::Checkerboard => "checker",
+            BgPreviewBackdrop::Dark => "dark",
+            BgPreviewBackdrop::Light => "light",
+            BgPreviewBackdrop::ChromaGreen => "green",
+        }
+    ));
+    if let Some(info) = &p.bg_last_info {
+        meta.push(format!("bg_last_info={}", sanitize_field(info)));
+    }
+    meta.push(format!("bg_source_kind={}", p.bg_source_kind));
+    if let Some(id) = p.current_ai_version_id {
+        meta.push(format!("current_ai_version_id={}", id));
+    }
+    meta.push(format!("next_ai_version_id={}", p.next_ai_version_id));
+    meta.push(format!("history_cursor={}", p.history_cursor));
+    meta.push(format!("current_snap={}", serialize_snapshot(&p.current_snap)));
+
+    let mut owned_names: Vec<(String, Vec<u8>)> = Vec::new();
+    for (id, scale, passes, label, info, img) in &p.ai_versions {
+        meta.push(format!(
+            "ai_ver={}\t{}\t{}\t{}\t{}",
+            id,
+            scale,
+            passes,
+            sanitize_field(label),
+            sanitize_field(info)
+        ));
+        owned_names.push((
+            format!("ai_v{}.png", id),
+            encode_png_bytes(&DynamicImage::ImageRgba8(img.clone()))?,
+        ));
+    }
+    for entry in &p.history {
+        meta.push(format!(
+            "hist={}\t{}",
+            sanitize_field(&entry.label),
+            serialize_snapshot(&entry.snapshot)
+        ));
+    }
+
+    let mut entries: Vec<(&str, Vec<u8>)> = Vec::new();
+    entries.push(("meta.txt", meta.join("\n").into_bytes()));
+    entries.push(("source.png", encode_png_bytes(&p.source_img)?));
+    if let Some(mask) = &p.bg_mask {
+        entries.push(("bg_mask.png", encode_png_bytes(&DynamicImage::ImageLuma8(mask.clone()))?));
+    }
+    if let Some(bg_src) = &p.bg_custom_src {
+        entries.push(("bg_src.png", encode_png_bytes(&DynamicImage::ImageRgba8(bg_src.clone()))?));
+    }
+    for (name, data) in &owned_names {
+        entries.push((name.as_str(), data.clone()));
+    }
+    Ok(pack_pss_entries(&entries))
+}
+
+fn deserialize_project_payload(bytes: &[u8]) -> Result<ProjectPayload, String> {
+    let mut entries = unpack_pss_entries(bytes)?;
+    let meta_bytes = entries
+        .remove("meta.txt")
+        .ok_or_else(|| "Projeto .pss sem meta.txt.".to_string())?;
+    let meta_str = std::str::from_utf8(&meta_bytes)
+        .map_err(|_| "meta.txt inválido no projeto .pss.".to_string())?;
+    let src_bytes = entries
+        .remove("source.png")
+        .ok_or_else(|| "Projeto .pss sem imagem base (source.png).".to_string())?;
+    let source_img = image::load_from_memory_with_format(&src_bytes, image::ImageFormat::Png)
+        .map_err(|e| format!("Falha ao decodificar source.png do projeto: {}", e))?;
+
+    let mut source_name = "projeto".to_string();
+    let mut active_tab = StudioTab::Pixel;
+    let mut ai_sub_tab = AiSubTab::Upscale;
+    let mut export_scale = 6u32;
+    let mut jpeg_quality = 95u8;
+    let mut export_tile_repeat = ExportTileRepeat::Single1x1;
+    let mut color_space_mode = ColorSpaceMode::Rgb;
+    let mut cmyk_options = CmykOptions::default();
+    let mut use_ai_for_pixel = true;
+    let mut vector_use_ai_source = true;
+    let mut vector_opts = VectorProOptions::default();
+    let mut recolor = RecolorParams::default();
+    let mut recolor_k = 8usize;
+    let mut bg_refine = BgRefineParams::default();
+    let mut bg_backdrop = BgPreviewBackdrop::Checkerboard;
+    let mut bg_last_info = None;
+    let mut bg_source_kind = "orig".to_string();
+    let mut current_ai_version_id = None;
+    let mut next_ai_version_id = 1u64;
+    let mut history_cursor = 0usize;
+    let mut current_snap: Option<StudioSnapshot> = None;
+    let mut ai_meta: Vec<(u64, u32, u32, String, String)> = Vec::new();
+    let mut history: Vec<HistoryEntry> = Vec::new();
+
+    for line in meta_str.lines() {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        match key {
+            "source_name" if !val.trim().is_empty() => source_name = val.trim().to_string(),
+            "active_tab" => {
+                active_tab = match val.trim() {
+                    "pattern" => StudioTab::Pattern,
+                    "recolor" => StudioTab::Recolor,
+                    "ai" => StudioTab::Ai,
+                    "vector" => StudioTab::Vector,
+                    "export" => StudioTab::Export,
+                    _ => StudioTab::Pixel,
+                };
+            }
+            "ai_sub_tab" => {
+                ai_sub_tab = if val.trim() == "remove_bg" {
+                    AiSubTab::RemoveBg
+                } else {
+                    AiSubTab::Upscale
+                };
+            }
+            "export_scale" => {
+                if let Ok(v) = val.trim().parse::<u32>() {
+                    export_scale = v.clamp(1, 64);
+                }
+            }
+            "jpeg_quality" => {
+                if let Ok(v) = val.trim().parse::<u8>() {
+                    jpeg_quality = v.clamp(70, 100);
+                }
+            }
+            "export_tile_repeat" => {
+                export_tile_repeat = match val.trim() {
+                    "2x2" => ExportTileRepeat::Grid2x2,
+                    "3x3" => ExportTileRepeat::Grid3x3,
+                    _ => ExportTileRepeat::Single1x1,
+                };
+            }
+            "color_space_mode" => {
+                color_space_mode = if val.trim() == "cmyk" {
+                    ColorSpaceMode::Cmyk
+                } else {
+                    ColorSpaceMode::Rgb
+                };
+            }
+            "cmyk_profile" => {
+                if let Ok(spec) = CmykProfileSpec::parse(val.trim()) {
+                    cmyk_options.profile = spec;
+                }
+            }
+            "cmyk_intent" => {
+                if let Ok(intent) = CmykIntent::parse(val.trim()) {
+                    cmyk_options.intent = intent;
+                }
+            }
+            "cmyk_bpc" => cmyk_options.black_point_compensation = val.trim() != "0",
+            "cmyk_paper" => {
+                if let Ok(cols) = parse_palette_hex(val.trim()) {
+                    if let Some(&c) = cols.first() {
+                        cmyk_options.paper_color = c;
+                    }
+                }
+            }
+            "use_ai_for_pixel" => use_ai_for_pixel = val.trim() != "0",
+            "vector_use_ai_source" => vector_use_ai_source = val.trim() != "0",
+            "vector_opts" => {
+                let c: Vec<&str> = val.split(',').collect();
+                if c.len() >= 6 {
+                    vector_opts.preset = match c[0] {
+                        "logo" => VectorPreset::LogoFlat,
+                        "illustration" => VectorPreset::Illustration,
+                        "lineart" => VectorPreset::LineArt,
+                        "poster" => VectorPreset::PhotoPoster,
+                        _ => VectorPreset::Auto,
+                    };
+                    vector_opts.colors = if c[1] == "auto" { None } else { c[1].parse().ok() };
+                    vector_opts.curve_precision = c[2].parse().unwrap_or(0.65);
+                    vector_opts.corner_sharpness = c[3].parse().unwrap_or(0.65);
+                    vector_opts.speckle_cleanup = c[4].parse().unwrap_or(0);
+                    vector_opts.remove_background = c[5] == "1";
+                }
+            }
+            "recolor" => {
+                let c: Vec<&str> = val.split(',').collect();
+                if c.len() >= 5 {
+                    recolor.enabled = c[0] == "1";
+                    recolor.strength = c[1].parse().unwrap_or(1.0);
+                    recolor.lightness_follow = c[2].parse().unwrap_or(0.35);
+                    recolor.softness = c[3].parse().unwrap_or(0.22);
+                    recolor_k = c[4].parse().unwrap_or(8).clamp(2, 16);
+                }
+            }
+            "recolor_group" => {
+                let c: Vec<&str> = val.split(',').collect();
+                if c.len() >= 5 {
+                    if let (Ok(sc), Ok(dc)) = (parse_palette_hex(c[0]), parse_palette_hex(c[1])) {
+                        if let (Some(&src), Some(&dst)) = (sc.first(), dc.first()) {
+                            recolor.groups.push(RecolorGroup {
+                                src,
+                                dst,
+                                locked: c[2] == "1",
+                                area_pct: c[3].parse().unwrap_or(0.0),
+                                manual: c[4] == "1",
+                            });
+                        }
+                    }
+                }
+            }
+            "bg_refine" => {
+                let c: Vec<&str> = val.split(',').collect();
+                if c.len() >= 5 {
+                    bg_refine = BgRefineParams {
+                        edge_shift: c[0].parse().unwrap_or(0),
+                        feather: c[1].parse().unwrap_or(0.5),
+                        contrast: c[2].parse().unwrap_or(0.15),
+                        defringe: c[3].parse().unwrap_or(0.4),
+                        invert: c[4] == "1",
+                    };
+                }
+            }
+            "bg_backdrop" => {
+                bg_backdrop = match val.trim() {
+                    "dark" => BgPreviewBackdrop::Dark,
+                    "light" => BgPreviewBackdrop::Light,
+                    "green" => BgPreviewBackdrop::ChromaGreen,
+                    _ => BgPreviewBackdrop::Checkerboard,
+                };
+            }
+            "bg_last_info" if !val.trim().is_empty() => bg_last_info = Some(val.to_string()),
+            "bg_source_kind" => bg_source_kind = val.trim().to_string(),
+            "current_ai_version_id" => current_ai_version_id = val.trim().parse().ok(),
+            "next_ai_version_id" => next_ai_version_id = val.trim().parse().unwrap_or(1).max(1),
+            "history_cursor" => history_cursor = val.trim().parse().unwrap_or(0),
+            "current_snap" => {
+                let cols: Vec<&str> = val.split('\t').collect();
+                current_snap = parse_snapshot(&cols);
+            }
+            "ai_ver" => {
+                let cols: Vec<&str> = val.split('\t').collect();
+                if cols.len() >= 5 {
+                    if let Ok(id) = cols[0].parse::<u64>() {
+                        ai_meta.push((
+                            id,
+                            cols[1].parse().unwrap_or(4),
+                            cols[2].parse().unwrap_or(1),
+                            cols[3].to_string(),
+                            cols[4].to_string(),
+                        ));
+                    }
+                }
+            }
+            "hist" => {
+                let cols: Vec<&str> = val.split('\t').collect();
+                if cols.len() >= 34 {
+                    if let Some(snapshot) = parse_snapshot(&cols[1..]) {
+                        history.push(HistoryEntry {
+                            label: cols[0].to_string(),
+                            snapshot,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut ai_versions = Vec::new();
+    for (id, scale, passes, label, info) in ai_meta {
+        if let Some(png_bytes) = entries.remove(&format!("ai_v{}.png", id)) {
+            let img = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+                .map_err(|e| format!("Falha ao decodificar ai_v{}.png: {}", id, e))?
+                .to_rgba8();
+            ai_versions.push((id, scale, passes, label, info, img));
+        }
+    }
+
+    let bg_mask = match entries.remove("bg_mask.png") {
+        Some(png_bytes) => Some(
+            image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+                .map_err(|e| format!("Falha ao decodificar bg_mask.png: {}", e))?
+                .to_luma8(),
+        ),
+        None => None,
+    };
+    let bg_custom_src = match entries.remove("bg_src.png") {
+        Some(png_bytes) => Some(
+            image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+                .map_err(|e| format!("Falha ao decodificar bg_src.png: {}", e))?
+                .to_rgba8(),
+        ),
+        None => None,
+    };
+
+    let fallback_snap = current_snap.unwrap_or_else(|| StudioSnapshot {
+        params: RenderParams::default(),
+        ai_tone: AiToneParams::default(),
+        transform_rot90: 0,
+        crop_norm: None,
+        pattern: PatternParams::default(),
+        pattern_enabled: false,
+        ai_version_id: current_ai_version_id,
+    });
+    if history.is_empty() {
+        history.push(HistoryEntry {
+            label: "Projeto carregado".to_string(),
+            snapshot: fallback_snap.clone(),
+        });
+        history_cursor = 0;
+    } else {
+        history_cursor = history_cursor.min(history.len() - 1);
+    }
+
+    Ok(ProjectPayload {
+        source_name,
+        active_tab,
+        ai_sub_tab,
+        export_scale,
+        jpeg_quality,
+        export_tile_repeat,
+        color_space_mode,
+        cmyk_options,
+        use_ai_for_pixel,
+        vector_use_ai_source,
+        vector_opts,
+        recolor,
+        recolor_k,
+        bg_refine,
+        bg_backdrop,
+        bg_last_info,
+        bg_source_kind,
+        current_ai_version_id,
+        next_ai_version_id,
+        current_snap: fallback_snap,
+        history,
+        history_cursor,
+        source_img,
+        ai_versions,
+        bg_mask,
+        bg_custom_src,
+    })
+}
+
 #[derive(Clone)]
 enum RenderSource {
     Ready(Arc<DynamicImage>),
@@ -2435,6 +3120,15 @@ impl StudioApp {
     }
 
     fn load_image_from_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("pss"))
+            .unwrap_or(false)
+        {
+            self.load_project_from_path(ctx, path);
+            return;
+        }
         match load_dynamic_image_from_path(&path) {
             Ok(img) => {
                 let name = path
@@ -2448,6 +3142,306 @@ impl StudioApp {
                 self.error_message = Some(format!("Erro ao abrir imagem: {}", err));
             }
         }
+    }
+
+    fn start_save_project(&mut self, ctx: &egui::Context) {
+        if self.export_in_progress.is_some() {
+            return;
+        }
+        let Some(raw_loaded) = self.raw_loaded.clone() else {
+            self.error_message = Some("Abra uma imagem antes de salvar o projeto.".to_string());
+            return;
+        };
+        let stem = self
+            .source_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("projeto");
+        let default_name = format!("{}.pss", stem);
+        let mut dlg = rfd::FileDialog::new()
+            .add_filter("Projeto Pixel Snapper (.pss)", &["pss"])
+            .set_file_name(&default_name);
+        if let Some(dir) = self
+            .source_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|d| d.is_dir())
+        {
+            dlg = dlg.set_directory(dir);
+        }
+        let Some(save_path) = dlg.save_file() else {
+            return;
+        };
+
+        let bg_source_kind;
+        let bg_custom_src;
+        if let Some(bg_src) = &self.bg_source_full {
+            if self
+                .ai_raw_full
+                .as_ref()
+                .map(|ai| Arc::ptr_eq(bg_src, ai))
+                .unwrap_or(false)
+            {
+                bg_source_kind = "ai".to_string();
+                bg_custom_src = None;
+            } else if self
+                .raw_original
+                .as_ref()
+                .map(|orig| orig.dimensions() == bg_src.dimensions())
+                .unwrap_or(false)
+            {
+                bg_source_kind = "orig".to_string();
+                bg_custom_src = None;
+            } else {
+                bg_source_kind = "custom".to_string();
+                bg_custom_src = Some((**bg_src).clone());
+            }
+        } else {
+            bg_source_kind = "orig".to_string();
+            bg_custom_src = None;
+        }
+
+        let mut ai_versions: Vec<(u64, u32, u32, String, String, RgbaImage)> = self
+            .ai_versions
+            .iter()
+            .map(|v| {
+                (
+                    v.id,
+                    v.scale_factor,
+                    v.passes,
+                    v.label.clone(),
+                    v.info.clone(),
+                    (*v.ai_full).clone(),
+                )
+            })
+            .collect();
+        if ai_versions.is_empty() {
+            if let Some(ai_full) = &self.ai_raw_full {
+                let id = self.current_ai_version_id.unwrap_or(1);
+                ai_versions.push((
+                    id,
+                    self.ai_scale_factor,
+                    self.ai_passes,
+                    format!("IA #{}", id),
+                    self.ai_last_info.clone().unwrap_or_default(),
+                    (**ai_full).clone(),
+                ));
+            }
+        }
+
+        let payload = ProjectPayload {
+            source_name: stem.to_string(),
+            active_tab: self.active_tab,
+            ai_sub_tab: self.ai_sub_tab,
+            export_scale: self.export_scale,
+            jpeg_quality: self.jpeg_quality,
+            export_tile_repeat: self.export_tile_repeat,
+            color_space_mode: self.color_space_mode,
+            cmyk_options: self.cmyk_options.clone(),
+            use_ai_for_pixel: self.use_ai_for_pixel,
+            vector_use_ai_source: self.vector_use_ai_source,
+            vector_opts: self.vector_opts,
+            recolor: self.recolor.clone(),
+            recolor_k: self.recolor_k,
+            bg_refine: self.bg_refine,
+            bg_backdrop: self.bg_backdrop,
+            bg_last_info: self.bg_last_info.clone(),
+            bg_source_kind,
+            current_ai_version_id: self.current_ai_version_id,
+            next_ai_version_id: self.next_ai_version_id,
+            current_snap: self.current_snapshot(),
+            history: self.history.clone(),
+            history_cursor: self.history_cursor,
+            source_img: (*raw_loaded).clone(),
+            ai_versions,
+            bg_mask: self.bg_mask_full.as_ref().map(|m| (**m).clone()),
+            bg_custom_src,
+        };
+
+        let hist_count = payload.history.len();
+        let ai_count = payload.ai_versions.len();
+        self.export_in_progress = Some("Salvando projeto (.pss)...".to_string());
+        self.status_message = "Salvando projeto (.pss)...".to_string();
+        let tx = self.export_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            let toast = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match serialize_project_payload(&payload) {
+                    Ok(bytes) => {
+                        let tmp_path = save_path.with_extension("pss.tmp");
+                        let write_res = std::fs::write(&tmp_path, &bytes).and_then(|_| {
+                            if save_path.exists() {
+                                let _ = std::fs::remove_file(&save_path);
+                            }
+                            std::fs::rename(&tmp_path, &save_path)
+                        });
+                        match write_res {
+                            Ok(()) => {
+                                let mb = bytes.len() as f64 / (1024.0 * 1024.0);
+                                ExportToast {
+                                    ok: true,
+                                    title: "Projeto salvo!".to_string(),
+                                    detail: format!(
+                                        "{:.1} MB • {} etapas no histórico • {} versões IA",
+                                        mb, hist_count, ai_count
+                                    ),
+                                    primary_path: Some(save_path),
+                                }
+                            }
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&tmp_path);
+                                ExportToast {
+                                    ok: false,
+                                    title: "Erro ao salvar projeto".to_string(),
+                                    detail: e.to_string(),
+                                    primary_path: None,
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => ExportToast {
+                        ok: false,
+                        title: "Erro ao salvar projeto".to_string(),
+                        detail: e,
+                        primary_path: None,
+                    },
+                }
+            }))
+            .unwrap_or_else(|_| ExportToast {
+                ok: false,
+                title: "Erro inesperado ao salvar projeto".to_string(),
+                detail: "Falha interna ao empacotar o arquivo .pss.".to_string(),
+                primary_path: None,
+            });
+            let _ = tx.send(toast);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn load_project_from_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.error_message = Some(format!("Erro ao ler projeto: {}", e));
+                return;
+            }
+        };
+        let p = match deserialize_project_payload(&bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error_message = Some(format!("Erro ao abrir projeto: {}", e));
+                return;
+            }
+        };
+
+        let hist_len = p.history.len();
+        let ai_len = p.ai_versions.len();
+        self.load_dynamic_image(ctx, p.source_img, Some(path.clone()), &p.source_name);
+        self.source_path = Some(
+            path.parent()
+                .map(|dir| dir.join(format!("{}.png", p.source_name)))
+                .unwrap_or_else(|| PathBuf::from(format!("{}.png", p.source_name))),
+        );
+
+        let snap = p.current_snap;
+        self.active_tab = p.active_tab;
+        self.ai_sub_tab = p.ai_sub_tab;
+        self.params = snap.params;
+        self.ai_tone = snap.ai_tone;
+        self.transform_rot90 = snap.transform_rot90;
+        self.crop_norm = snap.crop_norm;
+        self.pattern = snap.pattern;
+        self.pattern_enabled = snap.pattern_enabled;
+        self.recolor = p.recolor;
+        self.recolor_k = p.recolor_k;
+        self.use_ai_for_pixel = p.use_ai_for_pixel;
+        self.vector_use_ai_source = p.vector_use_ai_source;
+        self.vector_opts = p.vector_opts;
+        self.export_scale = p.export_scale;
+        self.jpeg_quality = p.jpeg_quality;
+        self.export_tile_repeat = p.export_tile_repeat;
+        self.color_space_mode = p.color_space_mode;
+        self.cmyk_options = p.cmyk_options;
+        self.bg_refine = p.bg_refine;
+        self.bg_backdrop = p.bg_backdrop;
+        self.bg_last_info = p.bg_last_info;
+
+        self.rebuild_prepared_source(ctx, true);
+
+        let ai_cap = self.preview_max_side(1200);
+        let ai_filter = self.preview_filter();
+        let orig_rgba = self.raw_original.as_ref().map(|d| d.to_rgba8());
+        self.ai_versions = p
+            .ai_versions
+            .into_iter()
+            .map(|(id, scale_factor, passes, label, info, ai_img)| {
+                let ai_prev = resize_max_side(&ai_img, ai_cap, ai_filter);
+                let base_prev = match &orig_rgba {
+                    Some(orig) => image::imageops::resize(
+                        orig,
+                        ai_prev.width().max(1),
+                        ai_prev.height().max(1),
+                        FilterType::CatmullRom,
+                    ),
+                    None => ai_prev.clone(),
+                };
+                AiStoredVersion {
+                    id,
+                    label,
+                    info,
+                    ai_full: Arc::new(ai_img),
+                    ai_prev: Arc::new(ai_prev),
+                    base_prev: Arc::new(base_prev),
+                    scale_factor,
+                    passes,
+                }
+            })
+            .collect();
+        let max_ver_id = self.ai_versions.iter().map(|v| v.id).max().unwrap_or(0);
+        self.next_ai_version_id = p.next_ai_version_id.max(max_ver_id + 1);
+        self.restore_ai_version_by_id(ctx, p.current_ai_version_id);
+
+        if let Some(mask) = p.bg_mask {
+            let bg_src = match p.bg_source_kind.as_str() {
+                "ai" => self
+                    .ai_raw_full
+                    .clone()
+                    .or_else(|| self.raw_original.as_ref().map(|d| Arc::new(d.to_rgba8()))),
+                "custom" => p
+                    .bg_custom_src
+                    .map(Arc::new)
+                    .or_else(|| self.raw_original.as_ref().map(|d| Arc::new(d.to_rgba8()))),
+                _ => self.raw_original.as_ref().map(|d| Arc::new(d.to_rgba8())),
+            };
+            self.bg_source_full = bg_src;
+            self.bg_mask_full = Some(Arc::new(mask));
+            self.rebuild_bg_preview_from_full(ctx);
+        }
+
+        self.history = p.history;
+        self.history_cursor = p.history_cursor;
+        self.history_dirty = false;
+        self.schedule_render();
+        if self.active_tab == StudioTab::Vector {
+            self.trigger_vectorize_pro(ctx);
+        }
+
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("projeto.pss");
+        self.status_message = format!(
+            "Projeto carregado: {} ({} etapas • {} versões IA)",
+            fname, hist_len, ai_len
+        );
+        self.export_toast = Some(ExportToast {
+            ok: true,
+            title: "Projeto carregado!".to_string(),
+            detail: format!("{} ({} etapas no histórico • {} versões IA)", fname, hist_len, ai_len),
+            primary_path: None,
+        });
     }
 
     fn ensure_soft_proof_converter(&mut self) -> Option<Arc<CmykConverter>> {
@@ -3383,12 +4377,13 @@ impl StudioApp {
         if ctx.wants_keyboard_input() {
             return;
         }
-        let (open_sc, save_sc, paste_sc, copy_sc, undo_sc, redo_sc, ab_sc, first_sc, hist_sc, reset_zoom, tab0, tab1, tab2, tab3, esc_sc) =
+        let (open_sc, save_sc, save_proj_sc, paste_sc, copy_sc, undo_sc, redo_sc, ab_sc, first_sc, hist_sc, reset_zoom, tab0, tab1, tab2, tab3, esc_sc) =
             ctx.input(|i| {
                 let cmd = i.modifiers.ctrl || i.modifiers.mac_cmd;
                 (
                     cmd && i.key_pressed(egui::Key::O),
-                    cmd && i.key_pressed(egui::Key::S),
+                    cmd && !i.modifiers.shift && i.key_pressed(egui::Key::S),
+                    cmd && i.modifiers.shift && i.key_pressed(egui::Key::S),
                     cmd && i.key_pressed(egui::Key::V),
                     cmd && i.key_pressed(egui::Key::C),
                     cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
@@ -3408,11 +4403,18 @@ impl StudioApp {
 
         if open_sc {
             if let Some(path) = rfd::FileDialog::new()
+                .add_filter(
+                    "Imagens e Projetos (.pss)",
+                    &["png", "jpg", "jpeg", "webp", "tif", "tiff", "pss"],
+                )
+                .add_filter("Projetos Pixel Snapper (.pss)", &["pss"])
                 .add_filter("Imagens", &["png", "jpg", "jpeg", "webp", "tif", "tiff"])
                 .pick_file()
             {
                 self.load_image_from_path(ctx, path);
             }
+        } else if save_proj_sc && self.raw_loaded.is_some() {
+            self.start_save_project(ctx);
         } else if paste_sc {
             self.paste_from_clipboard(ctx);
         } else if copy_sc && self.raw_original.is_some() {
@@ -3621,15 +4623,31 @@ impl eframe::App for StudioApp {
 
                 if ui
                     .button("Abrir...")
-                    .on_hover_text("Abrir imagem (Ctrl+O) — PNG, JPEG, WebP ou TIFF (RGB/CMYK)")
+                    .on_hover_text("Abrir imagem ou projeto (Ctrl+O) — PNG, JPEG, WebP, TIFF ou Projeto .pss")
                     .clicked()
                 {
                     if let Some(path) = rfd::FileDialog::new()
+                        .add_filter(
+                            "Imagens e Projetos (.pss)",
+                            &["png", "jpg", "jpeg", "webp", "tif", "tiff", "pss"],
+                        )
+                        .add_filter("Projetos Pixel Snapper (.pss)", &["pss"])
                         .add_filter("Imagens", &["png", "jpg", "jpeg", "webp", "tif", "tiff"])
                         .pick_file()
                     {
                         self.load_image_from_path(ctx, path);
                     }
+                }
+                let has_img = self.raw_loaded.is_some();
+                if ui
+                    .add_enabled(
+                        has_img && self.export_in_progress.is_none(),
+                        egui::Button::new("Salvar Projeto"),
+                    )
+                    .on_hover_text("Salvar projeto completo (.pss) com etapas do histórico, versões de IA e ajustes (Ctrl+Shift+S)")
+                    .clicked()
+                {
+                    self.start_save_project(ctx);
                 }
                 if ui
                     .button("Colar")
@@ -3639,7 +4657,6 @@ impl eframe::App for StudioApp {
                     self.paste_from_clipboard(ctx);
                 }
 
-                let has_img = self.raw_loaded.is_some();
                 if ui
                     .add_enabled(has_img, egui::Button::new("Copiar"))
                     .on_hover_text("Copiar resultado atual para a área de transferência (Ctrl+C)")
@@ -3959,7 +4976,7 @@ impl eframe::App for StudioApp {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(60.0);
-                        ui.heading("Arraste uma imagem (PNG, JPG, WebP ou TIFF) para cá");
+                        ui.heading("Arraste uma imagem (PNG, JPG, WebP, TIFF) ou Projeto (.pss) para cá");
                         ui.add_space(ui_theme::SPACE_MD);
                         ui.label(
                             egui::RichText::new("ou clique em \"Abrir...\" (Ctrl+O) • Ctrl+V para colar")
@@ -9174,4 +10191,92 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(StudioApp::new(cc, initial_path)))),
     )
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+    use image::{Luma, Rgba};
+
+    #[test]
+    fn pss_project_roundtrip_preserves_images_history_and_settings() {
+        let src = DynamicImage::ImageRgba8(RgbaImage::from_pixel(4, 3, Rgba([12, 34, 56, 255])));
+        let ai_img = RgbaImage::from_pixel(8, 6, Rgba([90, 120, 150, 255]));
+        let mask = GrayImage::from_pixel(4, 3, Luma([200]));
+
+        let mut snap1 = StudioSnapshot {
+            params: RenderParams::default(),
+            ai_tone: AiToneParams { strength: 0.8, sharpen: 0.4, brightness: 0.05, contrast: 1.1, saturation: 1.2 },
+            transform_rot90: 1,
+            crop_norm: Some([0.1, 0.2, 0.9, 0.8]),
+            pattern: PatternParams { axis: PatternAxis::Both, method: PatternMethod::Mirror, offset_x_pct: 50.0, offset_y_pct: 25.0, seam_blend: 0.2, light_equalize: 0.5 },
+            pattern_enabled: true,
+            ai_version_id: Some(2),
+        };
+        snap1.params.k_colors = 32;
+        snap1.params.palette_hex = "ff0000,00ff00".to_string();
+
+        let payload = ProjectPayload {
+            source_name: "estampa_floral".to_string(),
+            active_tab: StudioTab::Recolor,
+            ai_sub_tab: AiSubTab::RemoveBg,
+            export_scale: 4,
+            jpeg_quality: 92,
+            export_tile_repeat: ExportTileRepeat::Grid2x2,
+            color_space_mode: ColorSpaceMode::Cmyk,
+            cmyk_options: CmykOptions::default(),
+            use_ai_for_pixel: true,
+            vector_use_ai_source: false,
+            vector_opts: VectorProOptions { preset: VectorPreset::LogoFlat, colors: Some(12), curve_precision: 0.8, corner_sharpness: 0.5, speckle_cleanup: 4, remove_background: true },
+            recolor: RecolorParams {
+                enabled: true,
+                groups: vec![RecolorGroup { src: [10, 20, 30], dst: [200, 100, 50], locked: false, area_pct: 42.5, manual: true }],
+                strength: 0.9,
+                lightness_follow: 0.4,
+                softness: 0.3,
+            },
+            recolor_k: 6,
+            bg_refine: BgRefineParams { edge_shift: -2, feather: 1.5, contrast: 0.4, defringe: 0.6, invert: true },
+            bg_backdrop: BgPreviewBackdrop::ChromaGreen,
+            bg_last_info: Some("GPU DirectML • 4×3 px".to_string()),
+            bg_source_kind: "ai".to_string(),
+            current_ai_version_id: Some(2),
+            next_ai_version_id: 3,
+            current_snap: snap1.clone(),
+            history: vec![
+                HistoryEntry { label: "Imagem inicial".to_string(), snapshot: StudioSnapshot { params: RenderParams::default(), ai_tone: AiToneParams::default(), transform_rot90: 0, crop_norm: None, pattern: PatternParams::default(), pattern_enabled: false, ai_version_id: None } },
+                HistoryEntry { label: "Pattern + IA".to_string(), snapshot: snap1.clone() },
+            ],
+            history_cursor: 1,
+            source_img: src,
+            ai_versions: vec![(2, 4, 1, "IA #2: UltraSharp".to_string(), "4x GPU".to_string(), ai_img)],
+            bg_mask: Some(mask),
+            bg_custom_src: None,
+        };
+
+        let bytes = serialize_project_payload(&payload).expect("serialize pss");
+        let loaded = deserialize_project_payload(&bytes).expect("deserialize pss");
+
+        assert_eq!(loaded.source_name, "estampa_floral");
+        assert_eq!(loaded.active_tab, StudioTab::Recolor);
+        assert_eq!(loaded.ai_sub_tab, AiSubTab::RemoveBg);
+        assert_eq!(loaded.source_img.dimensions(), (4, 3));
+        assert_eq!(loaded.history.len(), 2);
+        assert_eq!(loaded.history_cursor, 1);
+        assert_eq!(loaded.history[1].label, "Pattern + IA");
+        assert_eq!(loaded.history[1].snapshot.transform_rot90, 1);
+        assert_eq!(loaded.history[1].snapshot.crop_norm, Some([0.1, 0.2, 0.9, 0.8]));
+        assert_eq!(loaded.history[1].snapshot.pattern.method, PatternMethod::Mirror);
+        assert_eq!(loaded.history[1].snapshot.ai_version_id, Some(2));
+        assert_eq!(loaded.ai_versions.len(), 1);
+        assert_eq!(loaded.ai_versions[0].5.dimensions(), (8, 6));
+        assert_eq!(loaded.recolor.groups.len(), 1);
+        assert_eq!(loaded.recolor.groups[0].dst, [200, 100, 50]);
+        assert_eq!(loaded.bg_refine.edge_shift, -2);
+        assert!(loaded.bg_refine.invert);
+        assert_eq!(loaded.bg_mask.as_ref().unwrap().get_pixel(0, 0)[0], 200);
+        assert_eq!(loaded.vector_opts.preset, VectorPreset::LogoFlat);
+        assert_eq!(loaded.vector_opts.colors, Some(12));
+        assert!(deserialize_project_payload(b"NOT_PSS").is_err());
+    }
 }
