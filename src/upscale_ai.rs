@@ -9,7 +9,7 @@ use crate::{PixelSnapperError, Result};
 
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
-fn get_ort_env() -> Result<&'static Environment> {
+pub(crate) fn get_ort_env() -> Result<&'static Environment> {
     if let Some(env) = ORT_ENV.get() {
         return Ok(env);
     }
@@ -26,7 +26,7 @@ fn get_ort_env() -> Result<&'static Environment> {
     Ok(ORT_ENV.get().expect("ORT_ENV initialized"))
 }
 
-fn build_session(env: &Environment, model_path: &Path, use_directml: bool) -> std::result::Result<Session, String> {
+pub(crate) fn build_session(env: &Environment, model_path: &Path, use_directml: bool) -> std::result::Result<Session, String> {
     let builder = Session::builder(env).map_err(|e| e.to_string())?;
     if use_directml {
         builder
@@ -47,7 +47,7 @@ fn build_session(env: &Environment, model_path: &Path, use_directml: bool) -> st
     }
 }
 
-fn app_local_models_dir() -> Option<PathBuf> {
+pub(crate) fn app_local_models_dir() -> Option<PathBuf> {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let trimmed = local.trim();
         if !trimmed.is_empty() {
@@ -69,7 +69,7 @@ fn app_local_models_dir() -> Option<PathBuf> {
     None
 }
 
-fn dir_is_writable(dir: &Path) -> bool {
+pub(crate) fn dir_is_writable(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
@@ -82,25 +82,27 @@ fn dir_is_writable(dir: &Path) -> bool {
     }
 }
 
-/// Discovers `.onnx` super-resolution models in standard `models/` locations
-/// (executable dir, user AppData dir, repo root above `target/`, and current working directory).
-pub fn discover_onnx_models() -> Vec<PathBuf> {
+pub(crate) fn discover_onnx_in_subdir(subdir: Option<&str>, rank_fn: impl Fn(&str) -> usize) -> Vec<PathBuf> {
+    let join_sub = |base: PathBuf| match subdir {
+        Some(sub) => base.join(sub),
+        None => base,
+    };
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            dirs.push(exe_dir.join("models"));
+            dirs.push(join_sub(exe_dir.join("models")));
             if let Some(parent1) = exe_dir.parent() {
                 if let Some(parent2) = parent1.parent() {
-                    dirs.push(parent2.join("models"));
+                    dirs.push(join_sub(parent2.join("models")));
                 }
             }
         }
     }
     if let Some(user_models) = app_local_models_dir() {
-        dirs.push(user_models);
+        dirs.push(join_sub(user_models));
     }
     if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("models"));
+        dirs.push(join_sub(cwd.join("models")));
     }
 
     let mut found = Vec::new();
@@ -128,19 +130,26 @@ pub fn discover_onnx_models() -> Vec<PathBuf> {
         }
     }
     found.sort_by(|a, b| {
-        let rank = |p: &PathBuf| -> usize {
+        let rank = |p: &PathBuf| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .and_then(|name| {
-                    CURATED_ONNX_MODELS
-                        .iter()
-                        .position(|m| m.filename.eq_ignore_ascii_case(name))
-                })
+                .map(&rank_fn)
                 .unwrap_or(usize::MAX)
         };
         rank(a).cmp(&rank(b)).then_with(|| a.file_name().cmp(&b.file_name()))
     });
     found
+}
+
+/// Discovers `.onnx` super-resolution models in standard `models/` locations
+/// (executable dir, user AppData dir, repo root above `target/`, and current working directory).
+pub fn discover_onnx_models() -> Vec<PathBuf> {
+    discover_onnx_in_subdir(None, |name| {
+        CURATED_ONNX_MODELS
+            .iter()
+            .position(|m| m.filename.eq_ignore_ascii_case(name))
+            .unwrap_or(usize::MAX)
+    })
 }
 
 /// Returns the default writable `models/` directory, falling back to `%LOCALAPPDATA%\PixelSnapperStudio\models`
@@ -366,12 +375,12 @@ pub fn find_curated_model_info(path: &Path) -> Option<&'static CuratedOnnxModel>
 }
 
 /// Downloads a curated `.onnx` model into `dest_dir` via system `curl`, writing to a temp file first.
-pub fn download_curated_model(model: &CuratedOnnxModel, dest_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn download_file_to(url: &str, filename: &str, dest_dir: &Path, min_bytes: u64) -> Result<PathBuf> {
     std::fs::create_dir_all(dest_dir).map_err(|e| {
         PixelSnapperError::ProcessingError(format!("Failed to create models dir: {}", e))
     })?;
-    let final_path = dest_dir.join(model.filename);
-    let tmp_path = dest_dir.join(format!("{}.downloading", model.filename));
+    let final_path = dest_dir.join(filename);
+    let tmp_path = dest_dir.join(format!("{}.downloading", filename));
     let _ = std::fs::remove_file(&tmp_path);
 
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
@@ -381,10 +390,10 @@ pub fn download_curated_model(model: &CuratedOnnxModel, dest_dir: &Path) -> Resu
             "--retry",
             "2",
             "--connect-timeout",
-            "15",
+            "20",
             "-o",
             &tmp_path.to_string_lossy(),
-            model.url,
+            url,
         ])
         .status()
         .map_err(|e| {
@@ -397,18 +406,18 @@ pub fn download_curated_model(model: &CuratedOnnxModel, dest_dir: &Path) -> Resu
     if !status.success() {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(PixelSnapperError::ProcessingError(format!(
-            "Download falhou ({:?}) para {}",
+            "Download falhou ({:?}) para {}. Verifique sua conexão.",
             status.code(),
-            model.filename
+            filename
         )));
     }
 
     let size = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
-    if size < 100_000 {
+    if size < min_bytes {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(PixelSnapperError::ProcessingError(format!(
-            "Arquivo baixado inválido ({} bytes) para {}",
-            size, model.filename
+            "Arquivo baixado incompleto ({} bytes) para {}",
+            size, filename
         )));
     }
 
@@ -421,6 +430,10 @@ pub fn download_curated_model(model: &CuratedOnnxModel, dest_dir: &Path) -> Resu
     })?;
 
     Ok(final_path)
+}
+
+pub fn download_curated_model(model: &CuratedOnnxModel, dest_dir: &Path) -> Result<PathBuf> {
+    download_file_to(model.url, model.filename, dest_dir, 100_000)
 }
 
 /// Runs tiled ONNX super-resolution on `img` with explicit backend selection.

@@ -2,6 +2,7 @@
 name = "spritefusion-pixel-snapper"
 version = "1.1.0"
 edition = "2021"
+autobins = false
 description = "Desktop Studio & CLI for pixel snapping, ONNX AI super-resolution, seamless pattern tiling, smooth vectorization, TIFF & ICC CMYK print export."
 license = "MIT"
 repository = "https://github.com/Tarnaph/pixel-snapper-studio"

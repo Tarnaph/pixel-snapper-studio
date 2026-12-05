@@ -211,6 +211,15 @@ mod ui_theme {
             .inner_margin(egui::Margin::symmetric(SPACE_MD, SPACE_XS))
     }
 
+    pub fn toast_frame(ui: &egui::Ui, bg_dark: Color32, bg_light: Color32, border: Color32) -> egui::Frame {
+        let fill = if is_dark(ui) { bg_dark } else { bg_light };
+        egui::Frame::none()
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.2, border))
+            .rounding(RADIUS_MD)
+            .inner_margin(SPACE_MD + SPACE_XS)
+    }
+
     pub fn apply(ctx: &egui::Context) {
         let mut dark = egui::Visuals::dark();
         dark.window_rounding = egui::Rounding::same(RADIUS_MD);
@@ -1209,9 +1218,7 @@ enum AiSubTab {
 
 struct BgReady {
     source_full: Arc<RgbaImage>,
-    source_prev: Arc<RgbaImage>,
     mask_full: Arc<GrayImage>,
-    mask_prev: Arc<GrayImage>,
     backend: String,
     elapsed_ms: u128,
 }
@@ -2136,6 +2143,30 @@ impl StudioApp {
         self.refresh_ai_preview_texture(ctx);
     }
 
+    fn rebuild_bg_preview_from_full(&mut self, ctx: &egui::Context) {
+        let (Some(src_full), Some(mask_full)) = (&self.bg_source_full, &self.bg_mask_full) else {
+            return;
+        };
+        let cap = self.preview_max_side(1280);
+        let filter = self.preview_filter();
+        let (w, h) = src_full.dimensions();
+        let (source_prev, mask_prev) = if w.max(h) > cap {
+            let src_p = resize_max_side(src_full, cap, filter);
+            let mask_p = image::imageops::resize(
+                mask_full.as_ref(),
+                src_p.width().max(1),
+                src_p.height().max(1),
+                FilterType::Triangle,
+            );
+            (Arc::new(src_p), Arc::new(mask_p))
+        } else {
+            (src_full.clone(), mask_full.clone())
+        };
+        self.bg_source_preview = Some(source_prev);
+        self.bg_mask_preview = Some(mask_prev);
+        self.refresh_bg_preview_texture(ctx);
+    }
+
     fn rebuild_preview_textures(&mut self, ctx: &egui::Context) {
         self.soft_proof_slots.clear();
         if let Some(loaded) = &self.raw_loaded {
@@ -2154,6 +2185,9 @@ impl StudioApp {
         self.rebuild_prepared_source(ctx, false);
         if self.ai_raw_full.is_some() {
             self.rebuild_ai_preview_from_full(ctx);
+        }
+        if self.bg_source_full.is_some() && self.bg_mask_full.is_some() {
+            self.rebuild_bg_preview_from_full(ctx);
         }
     }
 
@@ -3232,9 +3266,7 @@ impl StudioApp {
                                 ready.elapsed_ms as f64 / 1000.0
                             );
                             self.bg_source_full = Some(ready.source_full);
-                            self.bg_source_preview = Some(ready.source_prev);
                             self.bg_mask_full = Some(ready.mask_full);
-                            self.bg_mask_preview = Some(ready.mask_prev);
                             self.bg_last_info = Some(info.clone());
                             self.error_message = None;
                             self.status_message = format!("Fundo removido: {}", info);
@@ -3247,7 +3279,7 @@ impl StudioApp {
                             self.active_tab = StudioTab::Ai;
                             self.ai_sub_tab = AiSubTab::RemoveBg;
                             self.view_mode = ViewMode::SplitCompare;
-                            self.refresh_bg_preview_texture(ctx);
+                            self.rebuild_bg_preview_from_full(ctx);
                         }
                         Err(err) => {
                             self.error_message = Some(err.clone());
@@ -3717,7 +3749,10 @@ impl eframe::App for StudioApp {
                 if self.in_flight_job.is_some()
                     || self.export_in_progress.is_some()
                     || self.ai_in_progress
+                    || self.bg_in_progress
+                    || self.vector_in_progress
                     || self.model_dl_in_progress.is_some()
+                    || self.bg_dl_in_progress.is_some()
                     || self.batch_in_progress.is_some()
                 {
                     ui.spinner();
@@ -3725,23 +3760,33 @@ impl eframe::App for StudioApp {
                 if self.ai_in_progress {
                     let (done, total) = self.ai_progress;
                     ui.colored_label(
-                        Color32::from_rgb(130, 195, 255),
+                        ui_theme::accent_link(ui),
                         format!("IA Super-Resolução: bloco {}/{}", done, total),
+                    );
+                } else if self.bg_in_progress {
+                    ui.colored_label(
+                        ui_theme::status_ok(ui),
+                        "Removendo fundo com IA (GPU/CPU)...",
+                    );
+                } else if self.vector_in_progress {
+                    ui.colored_label(
+                        ui_theme::accent_link(ui),
+                        "Vetorizando contornos Pro...",
                     );
                 } else if let Some((done, total, fname)) = &self.batch_in_progress {
                     ui.colored_label(
-                        Color32::from_rgb(135, 225, 165),
+                        ui_theme::status_ok(ui),
                         format!("Lote {}/{}: {}", done, total, fname),
                     );
-                } else if let Some(dl_name) = &self.model_dl_in_progress {
+                } else if let Some(dl_name) = self.model_dl_in_progress.as_ref().or(self.bg_dl_in_progress.as_ref()) {
                     ui.colored_label(
-                        Color32::from_rgb(150, 200, 255),
+                        ui_theme::accent_link(ui),
                         format!("Baixando modelo {}...", dl_name),
                     );
                 } else if let Some(msg) = &self.export_in_progress {
-                    ui.colored_label(Color32::from_rgb(250, 200, 90), msg);
+                    ui.colored_label(ui_theme::status_warn(ui), msg);
                 } else if let Some(err) = &self.error_message {
-                    ui.colored_label(Color32::from_rgb(240, 95, 95), err);
+                    ui.colored_label(ui_theme::status_err(ui), err);
                 } else {
                     ui.label(&self.status_message);
                 }
@@ -3779,19 +3824,20 @@ impl eframe::App for StudioApp {
             });
         });
 
-        // Left 4-section panel
+        // Left 6-section panel
         egui::SidePanel::left("controls_panel")
             .resizable(true)
-            .default_width(375.0)
-            .min_width(330.0)
+            .default_width(405.0)
+            .min_width(355.0)
             .show(ctx, |ui| {
-                ui.add_space(6.0);
+                ui.add_space(ui_theme::SPACE_SM);
                 // 6-section tab bar
                 ui.columns(6, |cols| {
                     let tab_btn = |ui: &mut egui::Ui,
                                    active: bool,
                                    label: &str,
-                                   accent: Color32|
+                                   accent: Color32,
+                                   tooltip: &str|
                      -> bool {
                         let fill = if active {
                             accent
@@ -3807,8 +3853,9 @@ impl eframe::App for StudioApp {
                             [ui.available_width(), 32.0],
                             egui::Button::new(egui::RichText::new(label).strong().small().color(text_color))
                                 .fill(fill)
-                                .rounding(6.0),
+                                .rounding(ui_theme::RADIUS_MD),
                         )
+                        .on_hover_text(tooltip)
                         .clicked()
                     };
 
@@ -3822,6 +3869,7 @@ impl eframe::App for StudioApp {
                         self.active_tab == StudioTab::Pattern,
                         pat_label,
                         ui_theme::ACCENT_TEAL,
+                        "Criar padrão contínuo (seamless) para estamparia e texturas",
                     ) {
                         self.recolor_eyedropper = false;
                         self.active_tab = StudioTab::Pattern;
@@ -3836,6 +3884,7 @@ impl eframe::App for StudioApp {
                         self.active_tab == StudioTab::Recolor,
                         rec_label,
                         ui_theme::ACCENT_AMBER,
+                        "Recolorir grupos de cores com proteção de fundo e paletas Sanzo Wada",
                     ) {
                         self.active_tab = StudioTab::Recolor;
                     }
@@ -3844,6 +3893,7 @@ impl eframe::App for StudioApp {
                         self.active_tab == StudioTab::Ai,
                         "IA (HD)",
                         ui_theme::ACCENT_BLUE,
+                        "Super-resolução IA (ONNX) e remoção de fundo com ajuste de bordas",
                     ) {
                         self.recolor_eyedropper = false;
                         self.sync_recolor_full();
@@ -3854,6 +3904,7 @@ impl eframe::App for StudioApp {
                         self.active_tab == StudioTab::Pixel,
                         "Pixel",
                         ui_theme::ACCENT_PURPLE,
+                        "Pixel art, snap de grade, dithering e edição de paleta",
                     ) {
                         self.recolor_eyedropper = false;
                         self.sync_recolor_full();
@@ -3864,6 +3915,7 @@ impl eframe::App for StudioApp {
                         self.active_tab == StudioTab::Vector,
                         "Vetor",
                         ui_theme::ACCENT_VECTOR,
+                        "Vetorização Pro em curvas Bézier (SVG / PDF)",
                     ) {
                         self.recolor_eyedropper = false;
                         self.sync_recolor_full();
@@ -3880,6 +3932,7 @@ impl eframe::App for StudioApp {
                         self.active_tab == StudioTab::Export,
                         "Export",
                         ui_theme::ACCENT_GREEN,
+                        "Exportar PNG, JPG, SVG, PDF, TIFF CMYK (ICC) e Lote",
                     ) {
                         self.recolor_eyedropper = false;
                         self.sync_recolor_full();
@@ -3921,25 +3974,27 @@ impl eframe::App for StudioApp {
                 let mut vp_style_changed = false;
                 ui_theme::sub_bar_frame(ui).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Estilo:");
-                        vp_style_changed |= ui
-                            .selectable_value(
-                                &mut self.params.output_style,
-                                SvgStyle::Orthogonal,
-                                "Pixel Quadrado",
-                            )
-                            .on_hover_text("Mantém pixels nítidos (sem limite 16K em TIFF/PNG)")
-                            .changed();
-                        vp_style_changed |= ui
-                            .selectable_value(
-                                &mut self.params.output_style,
-                                SvgStyle::SmoothCurves,
-                                "Curvas Suaves HD",
-                            )
-                            .on_hover_text("Vetoriza contornos curvos em alta definição")
-                            .changed();
+                        if matches!(self.active_tab, StudioTab::Pixel | StudioTab::Export) {
+                            ui.label("Estilo:");
+                            vp_style_changed |= ui
+                                .selectable_value(
+                                    &mut self.params.output_style,
+                                    SvgStyle::Orthogonal,
+                                    "Pixel Quadrado",
+                                )
+                                .on_hover_text("Mantém pixels nítidos (sem limite 16K em TIFF/PNG)")
+                                .changed();
+                            vp_style_changed |= ui
+                                .selectable_value(
+                                    &mut self.params.output_style,
+                                    SvgStyle::SmoothCurves,
+                                    "Curvas Suaves HD",
+                                )
+                                .on_hover_text("Vetoriza contornos curvos em alta definição")
+                                .changed();
 
-                        ui.separator();
+                            ui.separator();
+                        }
                         ui.label("Visão:");
                         ui.selectable_value(&mut self.view_mode, ViewMode::SplitCompare, "Comparar");
                         ui.selectable_value(&mut self.view_mode, ViewMode::SideBySide, "Lado a Lado");
@@ -3983,12 +4038,12 @@ impl eframe::App for StudioApp {
                                 if slot.oog_pct < 0.05 {
                                     ui.colored_label(
                                         ui_theme::status_ok(ui),
-                                        egui::RichText::new("100% no gamut").small(),
+                                        egui::RichText::new("100% na gama").small(),
                                     );
                                 } else {
                                     ui.colored_label(
                                         ui_theme::status_warn(ui),
-                                        egui::RichText::new(format!("Fora gama: {:.1}%", slot.oog_pct)).small(),
+                                        egui::RichText::new(format!("Fora da gama: {:.1}%", slot.oog_pct)).small(),
                                     );
                                 }
                             }
@@ -4156,7 +4211,7 @@ impl eframe::App for StudioApp {
                             }
                         });
                     });
-                ui.add_space(4.0);
+                ui.add_space(ui_theme::SPACE_XS);
                 let pane_size = ui.available_size();
                 if let (Some(tex), Some(base_img)) = (&self.recolor_base_tex, &self.recolor_base_preview) {
                     let (rect, response) = ui.allocate_exact_size(pane_size, egui::Sense::click());
@@ -4686,6 +4741,7 @@ impl eframe::App for StudioApp {
 
             if self.ai_in_progress
                 || self.bg_in_progress
+                || self.vector_in_progress
                 || self.batch_in_progress.is_some()
                 || self.export_in_progress.is_some()
                 || self.export_toast.is_some()
@@ -4701,125 +4757,159 @@ impl eframe::App for StudioApp {
                             } else {
                                 0.0
                             };
-                            egui::Frame::none()
-                                .fill(Color32::from_rgba_unmultiplied(28, 32, 46, 245))
-                                .stroke(egui::Stroke::new(1.2, Color32::from_rgb(95, 165, 255)))
-                                .rounding(8.0)
-                                .inner_margin(12.0)
-                                .show(ui, |ui| {
-                                    ui.set_width(290.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.colored_label(
-                                            Color32::from_rgb(150, 200, 255),
-                                            egui::RichText::new("Melhorando Foto com IA...").strong(),
-                                        );
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.add(
-                                        egui::ProgressBar::new(frac)
-                                            .text(format!("Bloco {} / {}", done, total)),
+                            ui_theme::toast_frame(
+                                ui,
+                                Color32::from_rgba_unmultiplied(28, 32, 46, 245),
+                                Color32::from_rgba_unmultiplied(238, 245, 255, 248),
+                                ui_theme::accent_link(ui),
+                            )
+                            .show(ui, |ui| {
+                                ui.set_width(290.0);
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.colored_label(
+                                        ui_theme::accent_link(ui),
+                                        egui::RichText::new("Melhorando Foto com IA...").strong(),
                                     );
-                                    ui.add_space(4.0);
-                                    if ui.small_button("✖ Cancelar IA").clicked() {
-                                        if let Some(flag) = &self.ai_cancel_flag {
-                                            flag.store(true, Ordering::Relaxed);
-                                        }
-                                    }
                                 });
+                                ui.add_space(ui_theme::SPACE_XS);
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .text(format!("Bloco {} / {}", done, total)),
+                                );
+                                ui.add_space(ui_theme::SPACE_XS);
+                                if ui.small_button("✖ Cancelar IA").clicked() {
+                                    if let Some(flag) = &self.ai_cancel_flag {
+                                        flag.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            });
+                        } else if self.bg_in_progress {
+                            ui_theme::toast_frame(
+                                ui,
+                                Color32::from_rgba_unmultiplied(24, 38, 34, 245),
+                                Color32::from_rgba_unmultiplied(235, 249, 241, 248),
+                                ui_theme::status_ok(ui),
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.colored_label(
+                                        ui_theme::status_ok(ui),
+                                        egui::RichText::new("Removendo fundo com IA...").strong(),
+                                    );
+                                });
+                            });
+                        } else if self.vector_in_progress {
+                            ui_theme::toast_frame(
+                                ui,
+                                Color32::from_rgba_unmultiplied(24, 34, 44, 245),
+                                Color32::from_rgba_unmultiplied(236, 247, 253, 248),
+                                ui_theme::accent_link(ui),
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.colored_label(
+                                        ui_theme::accent_link(ui),
+                                        egui::RichText::new("Vetorizando contornos Pro...").strong(),
+                                    );
+                                });
+                            });
                         } else if let Some((done, total, fname)) = &self.batch_in_progress {
                             let frac = if *total > 0 {
                                 *done as f32 / *total as f32
                             } else {
                                 0.0
                             };
-                            egui::Frame::none()
-                                .fill(Color32::from_rgba_unmultiplied(24, 38, 34, 245))
-                                .stroke(egui::Stroke::new(1.2, Color32::from_rgb(80, 195, 130)))
-                                .rounding(8.0)
-                                .inner_margin(12.0)
-                                .show(ui, |ui| {
-                                    ui.set_width(290.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.colored_label(
-                                            Color32::from_rgb(160, 240, 190),
-                                            egui::RichText::new(format!("Lote {}/{}", done, total)).strong(),
-                                        );
-                                    });
-                                    ui.label(egui::RichText::new(fname).small());
-                                    ui.add(egui::ProgressBar::new(frac));
-                                    ui.add_space(4.0);
-                                    if ui.small_button("✖ Cancelar Lote").clicked() {
-                                        if let Some(flag) = &self.batch_cancel_flag {
-                                            flag.store(true, Ordering::Relaxed);
-                                        }
+                            ui_theme::toast_frame(
+                                ui,
+                                Color32::from_rgba_unmultiplied(24, 38, 34, 245),
+                                Color32::from_rgba_unmultiplied(235, 249, 241, 248),
+                                ui_theme::status_ok(ui),
+                            )
+                            .show(ui, |ui| {
+                                ui.set_width(290.0);
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.colored_label(
+                                        ui_theme::status_ok(ui),
+                                        egui::RichText::new(format!("Lote {}/{}", done, total)).strong(),
+                                    );
+                                });
+                                ui.label(egui::RichText::new(fname).small());
+                                ui.add(egui::ProgressBar::new(frac));
+                                ui.add_space(ui_theme::SPACE_XS);
+                                if ui.small_button("✖ Cancelar Lote").clicked() {
+                                    if let Some(flag) = &self.batch_cancel_flag {
+                                        flag.store(true, Ordering::Relaxed);
                                     }
-                                });
+                                }
+                            });
                         } else if let Some(msg) = &self.export_in_progress {
-                            egui::Frame::none()
-                                .fill(Color32::from_rgba_unmultiplied(32, 34, 42, 240))
-                                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(240, 190, 80)))
-                                .rounding(8.0)
-                                .inner_margin(12.0)
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.colored_label(
-                                            Color32::from_rgb(250, 210, 110),
-                                            egui::RichText::new(msg).strong(),
-                                        );
-                                    });
+                            ui_theme::toast_frame(
+                                ui,
+                                Color32::from_rgba_unmultiplied(32, 34, 42, 245),
+                                Color32::from_rgba_unmultiplied(255, 248, 232, 248),
+                                ui_theme::status_warn(ui),
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.colored_label(
+                                        ui_theme::status_warn(ui),
+                                        egui::RichText::new(msg).strong(),
+                                    );
                                 });
+                            });
                         } else if let Some(toast) = self.export_toast.clone() {
-                            let (bg, border, fg) = if toast.ok {
+                            let (bg_dark, bg_light, fg) = if toast.ok {
                                 (
                                     Color32::from_rgba_unmultiplied(20, 44, 30, 245),
-                                    Color32::from_rgb(70, 185, 105),
-                                    Color32::from_rgb(165, 245, 190),
+                                    Color32::from_rgba_unmultiplied(234, 249, 239, 248),
+                                    ui_theme::status_ok(ui),
                                 )
                             } else {
                                 (
                                     Color32::from_rgba_unmultiplied(54, 22, 22, 245),
-                                    Color32::from_rgb(210, 80, 80),
-                                    Color32::from_rgb(255, 175, 175),
+                                    Color32::from_rgba_unmultiplied(253, 235, 236, 248),
+                                    ui_theme::status_err(ui),
                                 )
                             };
-                            egui::Frame::none()
-                                .fill(bg)
-                                .stroke(egui::Stroke::new(1.2, border))
-                                .rounding(8.0)
-                                .inner_margin(12.0)
-                                .show(ui, |ui| {
-                                    ui.set_max_width(330.0);
-                                    ui.horizontal(|ui| {
-                                        ui.colored_label(
-                                            fg,
-                                            egui::RichText::new(&toast.title).strong(),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.small_button("x").clicked() {
-                                                    self.export_toast = None;
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.add_space(2.0);
-                                    ui.label(&toast.detail);
-                                    if let Some(path) = &toast.primary_path {
-                                        ui.add_space(6.0);
-                                        ui.horizontal(|ui| {
-                                            if ui.button("Abrir Arquivo").clicked() {
-                                                open_file_in_os(path);
+                            ui_theme::toast_frame(ui, bg_dark, bg_light, fg).show(ui, |ui| {
+                                ui.set_max_width(330.0);
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(
+                                        fg,
+                                        egui::RichText::new(&toast.title).strong(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button("✕")
+                                                .on_hover_text("Fechar aviso")
+                                                .clicked()
+                                            {
+                                                self.export_toast = None;
                                             }
-                                            if ui.button("Abrir Pasta").clicked() {
-                                                reveal_in_explorer(path);
-                                            }
-                                        });
-                                    }
+                                        },
+                                    );
                                 });
+                                ui.add_space(ui_theme::SPACE_XS);
+                                ui.label(&toast.detail);
+                                if let Some(path) = &toast.primary_path {
+                                    ui.add_space(ui_theme::SPACE_SM);
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Abrir Arquivo").clicked() {
+                                            open_file_in_os(path);
+                                        }
+                                        if ui.button("Abrir Pasta").clicked() {
+                                            reveal_in_explorer(path);
+                                        }
+                                    });
+                                }
+                            });
                         }
                     });
             }
@@ -4858,7 +4948,7 @@ impl StudioApp {
                 ui.label(
                     egui::RichText::new("Clique em qualquer etapa para voltar instantaneamente sem apagar as etapas seguintes.")
                         .small()
-                        .color(Color32::from_rgb(165, 170, 182)),
+                        .color(ui_theme::text_muted(ui)),
                 );
                 ui.separator();
 
@@ -4888,9 +4978,9 @@ impl StudioApp {
                             let prefix = if is_cur { "▶" } else { "  " };
                             let text = format!("{} #{}. {}", prefix, idx, entry.label);
                             let rt = if is_cur {
-                                egui::RichText::new(text).strong().color(Color32::WHITE)
+                                egui::RichText::new(text).strong()
                             } else if idx > self.history_cursor {
-                                egui::RichText::new(text).color(Color32::from_rgb(135, 140, 152))
+                                egui::RichText::new(text).color(ui_theme::text_muted(ui))
                             } else {
                                 egui::RichText::new(text)
                             };
@@ -4917,14 +5007,14 @@ impl StudioApp {
                 "Transforme a imagem em padrão horizontal, vertical ou ambos, ou apenas confira se as bordas já se encaixam antes de ir para 1. IA e 2. Pixel.",
             )
             .small()
-            .color(Color32::from_rgb(175, 180, 190)),
+            .color(ui_theme::text_muted(ui)),
         );
 
         let has_img = self.raw_loaded.is_some();
         if !has_img {
-            ui.add_space(8.0);
+            ui.add_space(ui_theme::SPACE_MD);
             ui.colored_label(
-                Color32::from_rgb(240, 180, 90),
+                ui_theme::status_warn(ui),
                 "Carregue uma imagem primeiro para configurar o Pattern.",
             );
             return;
@@ -4961,7 +5051,7 @@ impl StudioApp {
             });
         }
 
-        ui.add_space(6.0);
+        ui.add_space(ui_theme::SPACE_SM);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -5061,7 +5151,7 @@ impl StudioApp {
             immediate_commit = true;
         }
 
-        ui.add_space(4.0);
+        ui.add_space(ui_theme::SPACE_XS);
         ui.horizontal_wrapped(|ui| {
             let swap_btn = egui::Button::new(
                 egui::RichText::new("⇄ Trocar Quadrantes 50% (Q1↔Q4 • Q2↔Q3)")
@@ -5114,7 +5204,7 @@ impl StudioApp {
             any_dragging |= r.dragged();
         });
 
-        ui.add_space(4.0);
+        ui.add_space(ui_theme::SPACE_XS);
         let seam_enabled = self.pattern.axis != PatternAxis::Off
             && !matches!(self.pattern.method, PatternMethod::Mirror | PatternMethod::OffsetOnly);
         let seam_range = if self.pattern.method == PatternMethod::SmartQuilt {
@@ -5238,7 +5328,7 @@ impl StudioApp {
                 self.save_pattern_png(true);
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(ui_theme::SPACE_XS);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
@@ -5279,13 +5369,13 @@ impl StudioApp {
 
         let mut changed = false;
 
-        ui.add_space(6.0);
+        ui.add_space(ui_theme::SPACE_SM);
         ui_theme::card_frame(ui).show(ui, |ui| {
             changed |= ui
                 .checkbox(&mut self.recolor.enabled, "Ativar recoloração (aplica em IA / Pixel / Export)")
                 .changed();
 
-            ui.add_space(4.0);
+            ui.add_space(ui_theme::SPACE_XS);
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add(
@@ -5331,7 +5421,7 @@ impl StudioApp {
             });
         });
 
-        ui.add_space(6.0);
+        ui.add_space(ui_theme::SPACE_SM);
         ui_theme::card_frame(ui).show(ui, |ui| {
             ui.label(egui::RichText::new("Cores Principais da Arte").strong());
             ui.horizontal_wrapped(|ui| {
@@ -5371,7 +5461,7 @@ impl StudioApp {
                     .small()
                     .color(ui_theme::text_muted(ui)),
             );
-            ui.add_space(4.0);
+            ui.add_space(ui_theme::SPACE_XS);
 
             let mut remove_idx: Option<usize> = None;
             let group_count = self.recolor.groups.len();
@@ -5446,7 +5536,7 @@ impl StudioApp {
             }
         });
 
-        ui.add_space(6.0);
+        ui.add_space(ui_theme::SPACE_SM);
         ui_theme::card_frame(ui).show(ui, |ui| {
             ui.label(egui::RichText::new("Refino Suave (Oklab)").strong());
             let mut strength_pct = self.recolor.strength * 100.0;
@@ -5481,7 +5571,7 @@ impl StudioApp {
             }
         });
 
-        ui.add_space(6.0);
+        ui.add_space(ui_theme::SPACE_SM);
         ui_theme::card_frame(ui).show(ui, |ui| {
             ui.label(egui::RichText::new("Sanzo Wada — 348 Combinações").strong());
             ui.label(
@@ -5586,24 +5676,9 @@ impl StudioApp {
         std::thread::spawn(move || {
             let started = Instant::now();
             let result = predict_bg_mask(&src_full, &model_path).map(|(mask_full, backend)| {
-                let (w, h) = src_full.dimensions();
-                let max_prev = 1280u32;
-                let (source_prev, mask_prev) = if w.max(h) > max_prev {
-                    let scale = max_prev as f32 / w.max(h) as f32;
-                    let pw = ((w as f32 * scale).round() as u32).max(1);
-                    let ph = ((h as f32 * scale).round() as u32).max(1);
-                    (
-                        image::imageops::resize(&src_full, pw, ph, FilterType::Triangle),
-                        image::imageops::resize(&mask_full, pw, ph, FilterType::Triangle),
-                    )
-                } else {
-                    (src_full.clone(), mask_full.clone())
-                };
                 BgReady {
                     source_full: Arc::new(src_full),
-                    source_prev: Arc::new(source_prev),
                     mask_full: Arc::new(mask_full),
-                    mask_prev: Arc::new(mask_prev),
                     backend,
                     elapsed_ms: started.elapsed().as_millis(),
                 }
@@ -5633,7 +5708,17 @@ impl StudioApp {
         let (Some(src_prev), Some(mask_prev)) = (&self.bg_source_preview, &self.bg_mask_preview) else {
             return;
         };
-        let cutout = apply_bg_mask(src_prev, mask_prev, self.bg_refine);
+        let mut preview_refine = self.bg_refine;
+        if let Some(src_full) = &self.bg_source_full {
+            let full_max = src_full.width().max(src_full.height()).max(1) as f32;
+            let prev_max = src_prev.width().max(src_prev.height()).max(1) as f32;
+            if prev_max < full_max {
+                let scale = prev_max / full_max;
+                preview_refine.edge_shift = (preview_refine.edge_shift as f32 * scale).round() as i32;
+                preview_refine.feather *= scale;
+            }
+        }
+        let cutout = apply_bg_mask(src_prev, mask_prev, preview_refine);
         let composited = composite_preview_backdrop(&cutout, self.bg_backdrop);
         let tex = ctx.load_texture(
             "bg_remove_preview_tex",
@@ -5706,7 +5791,7 @@ impl StudioApp {
             .small()
             .color(ui_theme::text_muted(ui)),
         );
-        ui.add_space(6.0);
+        ui.add_space(ui_theme::SPACE_SM);
 
         ui.label(egui::RichText::new("Modelo de Recorte (.onnx)").strong());
         if self.bg_models.is_empty() {
@@ -5761,7 +5846,7 @@ impl StudioApp {
             }
         });
 
-        ui.add_space(4.0);
+        ui.add_space(ui_theme::SPACE_XS);
         if self.bg_in_progress {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -5791,10 +5876,10 @@ impl StudioApp {
         }
 
         if self.bg_mask_preview.is_some() {
-            ui.add_space(6.0);
+            ui.add_space(ui_theme::SPACE_SM);
             ui_theme::card_frame(ui).show(ui, |ui| {
                 ui.label(egui::RichText::new("Ajuste Fino das Bordas (Ao Vivo)").strong());
-                ui.add_space(4.0);
+                ui.add_space(ui_theme::SPACE_XS);
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("Fundo preview:").small());
@@ -5812,7 +5897,7 @@ impl StudioApp {
                     }
                 });
 
-                ui.add_space(4.0);
+                ui.add_space(ui_theme::SPACE_XS);
                 let mut changed = false;
                 changed |= ui
                     .add(
@@ -5858,7 +5943,7 @@ impl StudioApp {
                     self.refresh_bg_preview_texture(ctx);
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(ui_theme::SPACE_SM);
                 ui.horizontal(|ui| {
                     if ui
                         .add(
@@ -5891,7 +5976,7 @@ impl StudioApp {
             });
         }
 
-        ui.add_space(6.0);
+        ui.add_space(ui_theme::SPACE_SM);
         egui::CollapsingHeader::new("⬇ Modelos de Remoção de Fundo (1 clique)")
             .default_open(self.bg_models.is_empty())
             .show(ui, |ui| {
@@ -5975,7 +6060,7 @@ impl StudioApp {
                     [ui.available_width(), 28.0],
                     egui::Button::new(egui::RichText::new(label).strong().small().color(text_color))
                         .fill(fill)
-                        .rounding(5.0),
+                        .rounding(ui_theme::RADIUS_MD),
                 )
                 .clicked()
             };
@@ -5996,7 +6081,7 @@ impl StudioApp {
                 self.ai_sub_tab = AiSubTab::RemoveBg;
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(ui_theme::SPACE_SM);
 
         if self.ai_sub_tab == AiSubTab::RemoveBg {
             self.render_bg_remove_subtab(ui, ctx);
@@ -6013,7 +6098,7 @@ impl StudioApp {
         );
 
         if let Some((ow, oh)) = self.raw_original.as_ref().map(|i| i.dimensions()) {
-            ui.add_space(4.0);
+            ui.add_space(ui_theme::SPACE_XS);
             ui_theme::info_card_frame(ui).show(ui, |ui| {
                     let loaded_dims = self.raw_loaded.as_ref().map(|i| i.dimensions());
                     if let Some((lw, lh)) = loaded_dims {
@@ -6081,7 +6166,7 @@ impl StudioApp {
                 });
         }
 
-        ui.add_space(6.0);
+        ui.add_space(ui_theme::SPACE_SM);
         ui.label(egui::RichText::new("Modelo ONNX").strong());
         if self.ai_models.is_empty() {
             ui.colored_label(
@@ -6212,7 +6297,7 @@ impl StudioApp {
                 ];
 
                 for (group_title, group_desc, want_texture, badge_bg) in groups {
-                    ui.add_space(4.0);
+                    ui.add_space(ui_theme::SPACE_XS);
                     ui.horizontal_wrapped(|ui| {
                         let tag = if want_texture { "TEXTURA" } else { "UPSCALE" };
                         egui::Frame::none()
@@ -6306,7 +6391,7 @@ impl StudioApp {
                                 );
                                 if let Some(idx) = installed_idx {
                                     ui.horizontal(|ui| {
-                                        ui.add_space(6.0);
+                                        ui.add_space(ui_theme::SPACE_SM);
                                         for (opt, lbl) in [
                                             (None, "Nativa"),
                                             (Some(1u32), "1x"),
@@ -6339,7 +6424,7 @@ impl StudioApp {
                                 }
                             });
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(ui_theme::SPACE_XS);
                 }
                 if let Some(dl_name) = &self.model_dl_in_progress {
                     ui.horizontal(|ui| {
@@ -6359,7 +6444,7 @@ impl StudioApp {
             ui.radio_value(&mut self.ai_backend, AiBackend::Cpu, "CPU");
         });
 
-        ui.add_space(4.0);
+        ui.add_space(ui_theme::SPACE_XS);
         ui.horizontal_wrapped(|ui| {
             ui.label("Bloco (Tile):");
             for t in [128u32, 192, 256, 384, 512] {
@@ -6369,10 +6454,10 @@ impl StudioApp {
         ui.label(
             egui::RichText::new("Blocos maiores (256–384) são mais rápidos na GPU; menores (128–192) usam menos VRAM.")
                 .small()
-                .color(Color32::from_rgb(160, 165, 175)),
+                .color(ui_theme::text_muted(ui)),
         );
 
-        ui.add_space(4.0);
+        ui.add_space(ui_theme::SPACE_XS);
         ui.horizontal_wrapped(|ui| {
             ui.label("Sobreposição:");
             for ov in [8u32, 16, 24, 32] {
@@ -6380,7 +6465,7 @@ impl StudioApp {
             }
         });
 
-        ui.add_space(6.0);
+        ui.add_space(ui_theme::SPACE_SM);
         if let Some(ai_full) = &self.ai_raw_full {
             ui.checkbox(
                 &mut self.ai_chain_mode,
@@ -6416,7 +6501,7 @@ impl StudioApp {
             }
         }
 
-        ui.add_space(6.0);
+        ui.add_space(ui_theme::SPACE_SM);
         if self.ai_in_progress {
             let (done, total) = self.ai_progress;
             let frac = if total > 0 {
@@ -6428,7 +6513,7 @@ impl StudioApp {
                 egui::ProgressBar::new(frac)
                     .text(format!("Processando bloco {}/{}", done, total)),
             );
-            ui.add_space(4.0);
+            ui.add_space(ui_theme::SPACE_XS);
             if ui
                 .add(
                     egui::Button::new(
@@ -6540,7 +6625,7 @@ impl StudioApp {
                 self.record_history_step(Some("Resetar Ajustes IA".to_string()));
             }
 
-            ui.add_space(4.0);
+            ui.add_space(ui_theme::SPACE_XS);
             if ui
                 .checkbox(
                     &mut self.use_ai_for_pixel,
@@ -6551,7 +6636,7 @@ impl StudioApp {
                 self.refresh_pixel_source(ctx);
             }
 
-            ui.add_space(6.0);
+            ui.add_space(ui_theme::SPACE_SM);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Ir para Pixel & Vetor →").clicked() {
                     self.active_tab = StudioTab::Pixel;
@@ -6567,7 +6652,7 @@ impl StudioApp {
             });
 
             if !self.ai_versions.is_empty() {
-                ui.add_space(4.0);
+                ui.add_space(ui_theme::SPACE_XS);
                 let mut pick_ver: Option<Option<u64>> = None;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("Versões IA:").small());
@@ -6614,7 +6699,7 @@ impl StudioApp {
                     save_user_presets(&self.user_presets);
                 }
 
-                ui.add_space(4.0);
+                ui.add_space(ui_theme::SPACE_XS);
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_preset_name)
@@ -6678,7 +6763,7 @@ impl StudioApp {
                 .changed();
         });
 
-        ui.add_space(4.0);
+        ui.add_space(ui_theme::SPACE_XS);
         ui.label(egui::RichText::new("Estilo do Vetor & Escala HD").strong());
         ui.horizontal(|ui| {
             changed |= ui
@@ -6749,7 +6834,7 @@ impl StudioApp {
                     .map(|(gw, gh)| format!("  →  Grade: {}×{} px", gw, gh))
                     .unwrap_or_default();
                 ui.colored_label(
-                    Color32::from_rgb(155, 205, 255),
+                    ui_theme::accent_link(ui),
                     egui::RichText::new(format!("Entrada ({}): {}×{} px{}", src_kind, iw, ih, grid_part))
                         .small(),
                 );
@@ -6810,7 +6895,7 @@ impl StudioApp {
             }
 
             if !self.params.unlimited_colors || self.params.use_custom_palette {
-                ui.add_space(4.0);
+                ui.add_space(ui_theme::SPACE_XS);
                 ui.label(egui::RichText::new("Dithering").strong());
                 egui::ComboBox::from_id_salt("dither_combo")
                     .selected_text(dither_label(self.params.dither))
@@ -6995,7 +7080,7 @@ impl StudioApp {
             }
         });
 
-        ui.add_space(4.0);
+        ui.add_space(ui_theme::SPACE_XS);
         egui::CollapsingHeader::new("Sanzo Wada — 348 Combinações")
             .id_salt("sanzo_wada_browser")
             .default_open(false)
@@ -7125,13 +7210,13 @@ impl StudioApp {
             });
 
         if !self.latest_palette.is_empty() {
-            ui.add_space(6.0);
+            ui.add_space(ui_theme::SPACE_SM);
             ui.horizontal(|ui| {
                 ui.label(format!("Paleta ativa ({} cores):", self.latest_palette.len()));
                 ui.label(
                     egui::RichText::new("(clique para editar/mesclar)")
                         .small()
-                        .color(Color32::from_rgb(155, 160, 172)),
+                        .color(ui_theme::text_muted(ui)),
                 );
             });
             let max_swatches = 96usize;
@@ -7484,7 +7569,7 @@ impl StudioApp {
                         .small()
                         .color(ui_theme::text_muted(ui)),
                 );
-                ui.add_space(4.0);
+                ui.add_space(ui_theme::SPACE_XS);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(format!("Cores: {}", res.color_count)).small());
                     ui.label(egui::RichText::new("•").small().color(ui_theme::text_muted(ui)));
@@ -7879,7 +7964,7 @@ impl StudioApp {
                     };
                     format!("Entrada usada ({}): {}×{} px", kind, iw, ih)
                 });
-                ui.add_space(4.0);
+                ui.add_space(ui_theme::SPACE_XS);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Repetição (Tile):");
                     ui.selectable_value(&mut self.export_tile_repeat, ExportTileRepeat::Single1x1, "1×1 (Normal)");
@@ -7904,14 +7989,14 @@ impl StudioApp {
                 });
             }
 
-            ui.add_space(6.0);
+            ui.add_space(ui_theme::SPACE_SM);
             ui.add(
                 egui::Slider::new(&mut self.jpeg_quality, 70..=100)
                     .suffix("%")
                     .text("Qualidade JPEG"),
             );
 
-            ui.add_space(6.0);
+            ui.add_space(ui_theme::SPACE_SM);
             ui.label(egui::RichText::new("Salvar escolhendo destino").strong());
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -7955,7 +8040,7 @@ impl StudioApp {
                     self.start_export(ctx, ExportKind::Pdf, None);
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(ui_theme::SPACE_XS);
             if ui
                 .add_enabled(
                     can_export,
@@ -7999,13 +8084,13 @@ impl StudioApp {
                     ui.label(format!("Força da IA: {:.0}%", self.ai_tone.strength * 100.0));
                 });
             }
-            ui.add_space(6.0);
+            ui.add_space(ui_theme::SPACE_SM);
             ui.add(
                 egui::Slider::new(&mut self.jpeg_quality, 70..=100)
                     .suffix("%")
                     .text("Qualidade JPEG"),
             );
-            ui.add_space(6.0);
+            ui.add_space(ui_theme::SPACE_SM);
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(can_export && has_ai, egui::Button::new("Salvar Foto IA (PNG)..."))
@@ -8171,7 +8256,7 @@ impl StudioApp {
                         }
                     });
 
-                ui.add_space(4.0);
+                ui.add_space(ui_theme::SPACE_XS);
                 if let Some((done, total, fname)) = &self.batch_in_progress {
                     ui.label(egui::RichText::new(format!("{}/{}: {}", done, total, fname)).small());
                     if ui.button("✖ Cancelar Lote").clicked() {
@@ -8373,7 +8458,7 @@ fn draw_crop_canvas(
         crop_rect.left_top() + Vec2::new(6.0, 6.0),
         egui::Align2::LEFT_TOP,
         format!("Arraste para selecionar ({}% x {}%)", w_pct, h_pct),
-        egui::FontId::proportional(13.0),
+        egui::TextStyle::Button.resolve(ui.style()),
         Color32::WHITE,
     );
 }
@@ -8445,7 +8530,7 @@ fn draw_quadrant_guides_overlay(
             p,
             egui::Align2::CENTER_CENTER,
             lbl,
-            egui::FontId::proportional(14.0),
+            egui::TextStyle::Body.resolve(ui.style()),
             Color32::from_rgba_unmultiplied(255, 255, 255, 190),
         );
     }
@@ -8565,14 +8650,15 @@ fn draw_split_compare_pane(
         handle_center,
         egui::Align2::CENTER_CENTER,
         "<>",
-        egui::FontId::proportional(11.0),
+        egui::TextStyle::Small.resolve(ui.style()),
         Color32::WHITE,
     );
     let pill_bg = Color32::from_rgba_unmultiplied(16, 18, 24, 195);
+    let pill_font = egui::TextStyle::Button.resolve(ui.style());
     let left_text = format!("{} ({:.0}%)", left_label, *split_ratio * 100.0);
     let left_galley = painter.layout_no_wrap(
         left_text,
-        egui::FontId::proportional(12.5),
+        pill_font.clone(),
         Color32::WHITE,
     );
     let left_pos = Pos2::new(rect.left() + 12.0, rect.top() + 10.0);
@@ -8582,7 +8668,7 @@ fn draw_split_compare_pane(
 
     let right_galley = painter.layout_no_wrap(
         right_label.to_string(),
-        egui::FontId::proportional(12.5),
+        pill_font,
         Color32::WHITE,
     );
     let right_pos = Pos2::new(

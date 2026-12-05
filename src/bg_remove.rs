@@ -1,54 +1,14 @@
-use image::{imageops::FilterType, GrayImage, Luma, Rgba, RgbaImage};
+use image::{imageops::FilterType, GrayImage, Luma, RgbaImage};
 use ndarray::Array4;
-use ort::{environment::Environment, ep, session::Session, value::Tensor};
+use ort::{session::Session, value::Tensor};
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
+use crate::upscale_ai::{
+    app_local_models_dir, build_session, dir_is_writable, discover_onnx_in_subdir,
+    download_file_to, get_ort_env,
+};
 use crate::{PixelSnapperError, Result};
-
-static BG_ORT_ENV: OnceLock<Environment> = OnceLock::new();
-
-fn get_ort_env() -> Result<&'static Environment> {
-    if let Some(env) = BG_ORT_ENV.get() {
-        return Ok(env);
-    }
-    let env = ort::init()
-        .with_name("pixel-snapper-studio-bg")
-        .build()
-        .map_err(|e| {
-            PixelSnapperError::ProcessingError(format!(
-                "Failed to initialize ONNX Runtime: {}",
-                e
-            ))
-        })?;
-    let _ = BG_ORT_ENV.set(env);
-    Ok(BG_ORT_ENV.get().expect("BG_ORT_ENV initialized"))
-}
-
-fn build_session(
-    env: &Environment,
-    model_path: &Path,
-    use_directml: bool,
-) -> std::result::Result<Session, String> {
-    let builder = Session::builder(env).map_err(|e| e.to_string())?;
-    if use_directml {
-        builder
-            .with_memory_pattern(false)
-            .map_err(|e| e.to_string())?
-            .with_parallel_execution(false)
-            .map_err(|e| e.to_string())?
-            .with_execution_providers([ep::DirectML::default().build()])
-            .map_err(|e| e.to_string())?
-            .commit_from_file(model_path)
-            .map_err(|e| e.to_string())
-    } else {
-        builder
-            .with_execution_providers([ep::CPU::default().build()])
-            .map_err(|e| e.to_string())?
-            .commit_from_file(model_path)
-            .map_err(|e| e.to_string())
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BgNormKind {
@@ -107,47 +67,6 @@ pub fn find_curated_bg_model(path: &Path) -> Option<&'static CuratedBgModel> {
         .find(|m| m.filename.eq_ignore_ascii_case(fname))
 }
 
-fn dir_is_writable(dir: &Path) -> bool {
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let probe = dir.join(format!(".write_probe_{}", std::process::id()));
-    if std::fs::write(&probe, b"ok").is_ok() {
-        let _ = std::fs::remove_file(&probe);
-        true
-    } else {
-        false
-    }
-}
-
-fn app_local_bg_models_dir() -> Option<PathBuf> {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let trimmed = local.trim();
-        if !trimmed.is_empty() {
-            return Some(
-                PathBuf::from(trimmed)
-                    .join("PixelSnapperStudio")
-                    .join("models")
-                    .join("bg_remove"),
-            );
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return Some(
-                PathBuf::from(trimmed)
-                    .join(".local")
-                    .join("share")
-                    .join("PixelSnapperStudio")
-                    .join("models")
-                    .join("bg_remove"),
-            );
-        }
-    }
-    None
-}
-
 pub fn default_bg_models_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
@@ -157,7 +76,7 @@ pub fn default_bg_models_dir() -> PathBuf {
             }
         }
     }
-    if let Some(local_dir) = app_local_bg_models_dir() {
+    if let Some(local_dir) = app_local_models_dir().map(|d| d.join("bg_remove")) {
         let _ = std::fs::create_dir_all(&local_dir);
         return local_dir;
     }
@@ -165,110 +84,16 @@ pub fn default_bg_models_dir() -> PathBuf {
 }
 
 pub fn discover_bg_models() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            dirs.push(exe_dir.join("models").join("bg_remove"));
-            if let Some(p1) = exe_dir.parent() {
-                if let Some(p2) = p1.parent() {
-                    dirs.push(p2.join("models").join("bg_remove"));
-                }
-            }
-        }
-    }
-    if let Some(local_dir) = app_local_bg_models_dir() {
-        dirs.push(local_dir);
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("models").join("bg_remove"));
-    }
-
-    let mut found = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for dir in dirs {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("onnx"))
-                        .unwrap_or(false)
-                {
-                    let key = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    if seen.insert(key) {
-                        found.push(p);
-                    }
-                }
-            }
-        }
-    }
-    found.sort_by(|a, b| {
-        let rank = |p: &Path| {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            CURATED_BG_MODELS
-                .iter()
-                .position(|m| m.filename.eq_ignore_ascii_case(name))
-                .unwrap_or(999)
-        };
-        rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
-    });
-    found
+    discover_onnx_in_subdir(Some("bg_remove"), |name| {
+        CURATED_BG_MODELS
+            .iter()
+            .position(|m| m.filename.eq_ignore_ascii_case(name))
+            .unwrap_or(usize::MAX)
+    })
 }
 
 pub fn download_bg_model(model: &CuratedBgModel, dest_dir: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(dest_dir).map_err(|e| {
-        PixelSnapperError::ProcessingError(format!("Failed to create bg_remove dir: {}", e))
-    })?;
-    let final_path = dest_dir.join(model.filename);
-    let tmp_path = dest_dir.join(format!("{}.downloading", model.filename));
-    let _ = std::fs::remove_file(&tmp_path);
-
-    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let status = std::process::Command::new(curl_bin)
-        .args([
-            "-fL",
-            "--retry",
-            "2",
-            "--connect-timeout",
-            "20",
-            "-o",
-            &tmp_path.to_string_lossy(),
-            model.url,
-        ])
-        .status()
-        .map_err(|e| {
-            PixelSnapperError::ProcessingError(format!("Failed to run {}: {}", curl_bin, e))
-        })?;
-
-    if !status.success() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(PixelSnapperError::ProcessingError(format!(
-            "Download de {} falhou (código {:?}). Verifique sua conexão.",
-            model.filename,
-            status.code()
-        )));
-    }
-    let meta = std::fs::metadata(&tmp_path).map_err(|e| {
-        PixelSnapperError::ProcessingError(format!("Downloaded file unreadable: {}", e))
-    })?;
-    if meta.len() < 10_000_000 {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(PixelSnapperError::ProcessingError(format!(
-            "Arquivo baixado para {} parece incompleto ({} bytes).",
-            model.filename,
-            meta.len()
-        )));
-    }
-    let _ = std::fs::remove_file(&final_path);
-    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
-        PixelSnapperError::ProcessingError(format!("Failed to finalize model file: {}", e))
-    })?;
-    Ok(final_path)
+    download_file_to(model.url, model.filename, dest_dir, 10_000_000)
 }
 
 /// Runs a 1024x1024 ONNX background removal model (BiRefNet / RMBG-1.4) and returns
@@ -512,7 +337,7 @@ pub fn apply_bg_mask(image: &RgbaImage, mask: &GrayImage, params: BgRefineParams
         let is_erode = shift < 0;
         let mut tmp = vec![0.0f32; uw * uh];
         // Horizontal
-        for y in 0..uh {
+        tmp.par_chunks_mut(uw).enumerate().for_each(|(y, out_row)| {
             let row = y * uw;
             for x in 0..uw {
                 let x0 = x.saturating_sub(radius);
@@ -522,11 +347,11 @@ pub fn apply_bg_mask(image: &RgbaImage, mask: &GrayImage, params: BgRefineParams
                     let v = alpha[row + xx];
                     acc = if is_erode { acc.min(v) } else { acc.max(v) };
                 }
-                tmp[row + x] = acc;
+                out_row[x] = acc;
             }
-        }
+        });
         // Vertical
-        for y in 0..uh {
+        alpha.par_chunks_mut(uw).enumerate().for_each(|(y, out_row)| {
             let y0 = y.saturating_sub(radius);
             let y1 = (y + radius).min(uh - 1);
             for x in 0..uw {
@@ -535,9 +360,9 @@ pub fn apply_bg_mask(image: &RgbaImage, mask: &GrayImage, params: BgRefineParams
                     let v = tmp[yy * uw + x];
                     acc = if is_erode { acc.min(v) } else { acc.max(v) };
                 }
-                alpha[y * uw + x] = acc;
+                out_row[x] = acc;
             }
-        }
+        });
     }
 
     // 2. Separable box blur for feathering
@@ -550,73 +375,70 @@ pub fn apply_bg_mask(image: &RgbaImage, mask: &GrayImage, params: BgRefineParams
     let contrast = params.contrast.clamp(0.0, 1.0);
     if contrast > 0.001 {
         let gain = 1.0 + contrast * 9.0; // 1x..10x slope
-        for a in &mut alpha {
+        alpha.par_iter_mut().for_each(|a| {
             *a = ((*a - 0.5) * gain + 0.5).clamp(0.0, 1.0);
-        }
+        });
     }
 
     let defringe = params.defringe.clamp(0.0, 1.0);
     let mut out = RgbaImage::new(w, h);
     let src_raw = image.as_raw();
 
-    for y in 0..uh {
-        for x in 0..uw {
-            let idx = y * uw + x;
-            let src_a = src_raw[idx * 4 + 3] as f32 / 255.0;
-            let a = (alpha[idx] * src_a).clamp(0.0, 1.0);
-            let mut r = src_raw[idx * 4] as f32;
-            let mut g = src_raw[idx * 4 + 1] as f32;
-            let mut b = src_raw[idx * 4 + 2] as f32;
+    out.as_mut()
+        .par_chunks_mut(uw * 4)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            for x in 0..uw {
+                let idx = y * uw + x;
+                let src_a = src_raw[idx * 4 + 3] as f32 / 255.0;
+                let a = (alpha[idx] * src_a).clamp(0.0, 1.0);
+                let mut r = src_raw[idx * 4] as f32;
+                let mut g = src_raw[idx * 4 + 1] as f32;
+                let mut b = src_raw[idx * 4 + 2] as f32;
 
-            // 4. Edge color decontamination (pull RGB from nearest opaque foreground pixels)
-            if defringe > 0.01 && a > 0.01 && a < 0.96 {
-                let mut wr = 0.0f32;
-                let mut wg = 0.0f32;
-                let mut wb = 0.0f32;
-                let mut wsum = 0.0f32;
-                let rad: isize = 3;
-                for dy in -rad..=rad {
-                    let ny = y as isize + dy;
-                    if ny < 0 || ny >= uh as isize {
-                        continue;
-                    }
-                    for dx in -rad..=rad {
-                        let nx = x as isize + dx;
-                        if nx < 0 || nx >= uw as isize {
+                // 4. Edge color decontamination (pull RGB from nearest opaque foreground pixels)
+                if defringe > 0.01 && a > 0.01 && a < 0.96 {
+                    let mut wr = 0.0f32;
+                    let mut wg = 0.0f32;
+                    let mut wb = 0.0f32;
+                    let mut wsum = 0.0f32;
+                    let rad: isize = 3;
+                    for dy in -rad..=rad {
+                        let ny = y as isize + dy;
+                        if ny < 0 || ny >= uh as isize {
                             continue;
                         }
-                        let nidx = ny as usize * uw + nx as usize;
-                        let na = alpha[nidx];
-                        if na > 0.85 {
-                            let weight = na * na;
-                            wr += src_raw[nidx * 4] as f32 * weight;
-                            wg += src_raw[nidx * 4 + 1] as f32 * weight;
-                            wb += src_raw[nidx * 4 + 2] as f32 * weight;
-                            wsum += weight;
+                        for dx in -rad..=rad {
+                            let nx = x as isize + dx;
+                            if nx < 0 || nx >= uw as isize {
+                                continue;
+                            }
+                            let nidx = ny as usize * uw + nx as usize;
+                            let na = alpha[nidx];
+                            if na > 0.85 {
+                                let weight = na * na;
+                                wr += src_raw[nidx * 4] as f32 * weight;
+                                wg += src_raw[nidx * 4 + 1] as f32 * weight;
+                                wb += src_raw[nidx * 4 + 2] as f32 * weight;
+                                wsum += weight;
+                            }
                         }
                     }
+                    if wsum > 0.0 {
+                        let strength = defringe * (1.0 - a).min(0.95);
+                        r = r * (1.0 - strength) + (wr / wsum) * strength;
+                        g = g * (1.0 - strength) + (wg / wsum) * strength;
+                        b = b * (1.0 - strength) + (wb / wsum) * strength;
+                    }
                 }
-                if wsum > 0.0 {
-                    let strength = defringe * (1.0 - a).min(0.95);
-                    r = r * (1.0 - strength) + (wr / wsum) * strength;
-                    g = g * (1.0 - strength) + (wg / wsum) * strength;
-                    b = b * (1.0 - strength) + (wb / wsum) * strength;
-                }
-            }
 
-            let out_a = (a * 255.0).round().clamp(0.0, 255.0) as u8;
-            out.put_pixel(
-                x as u32,
-                y as u32,
-                Rgba([
-                    r.round().clamp(0.0, 255.0) as u8,
-                    g.round().clamp(0.0, 255.0) as u8,
-                    b.round().clamp(0.0, 255.0) as u8,
-                    out_a,
-                ]),
-            );
-        }
-    }
+                let dst = x * 4;
+                out_row[dst] = r.round().clamp(0.0, 255.0) as u8;
+                out_row[dst + 1] = g.round().clamp(0.0, 255.0) as u8;
+                out_row[dst + 2] = b.round().clamp(0.0, 255.0) as u8;
+                out_row[dst + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        });
 
     out
 }
@@ -624,31 +446,40 @@ pub fn apply_bg_mask(image: &RgbaImage, mask: &GrayImage, params: BgRefineParams
 /// Composites a transparent RGBA image over a visual preview backdrop (checkerboard, dark, light, or chroma green).
 pub fn composite_preview_backdrop(image: &RgbaImage, backdrop: BgPreviewBackdrop) -> RgbaImage {
     let (w, h) = image.dimensions();
+    let uw = w as usize;
     let mut out = RgbaImage::new(w, h);
-    let tile: u32 = ((w.max(h) / 48).clamp(8, 24)) as u32;
+    let src_raw = image.as_raw();
+    let tile: usize = ((w.max(h) / 48).clamp(8, 24)) as usize;
 
-    for y in 0..h {
-        for x in 0..w {
-            let p = image.get_pixel(x, y);
-            let a = p[3] as f32 / 255.0;
-            let bg = match backdrop {
-                BgPreviewBackdrop::Checkerboard => {
-                    if ((x / tile) + (y / tile)) % 2 == 0 {
-                        [210u8, 214, 220]
-                    } else {
-                        [165u8, 170, 178]
+    out.as_mut()
+        .par_chunks_mut(uw * 4)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let row = y * uw * 4;
+            let ty = y / tile;
+            for x in 0..uw {
+                let s = row + x * 4;
+                let a = src_raw[s + 3] as f32 / 255.0;
+                let inv_a = 1.0 - a;
+                let bg = match backdrop {
+                    BgPreviewBackdrop::Checkerboard => {
+                        if ((x / tile) + ty) % 2 == 0 {
+                            [210.0f32, 214.0, 220.0]
+                        } else {
+                            [165.0f32, 170.0, 178.0]
+                        }
                     }
-                }
-                BgPreviewBackdrop::Dark => [24u8, 26, 32],
-                BgPreviewBackdrop::Light => [255u8, 255, 255],
-                BgPreviewBackdrop::ChromaGreen => [34u8, 200, 90],
-            };
-            let r = (p[0] as f32 * a + bg[0] as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-            let g = (p[1] as f32 * a + bg[1] as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-            let b = (p[2] as f32 * a + bg[2] as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-            out.put_pixel(x, y, Rgba([r, g, b, 255]));
-        }
-    }
+                    BgPreviewBackdrop::Dark => [24.0f32, 26.0, 32.0],
+                    BgPreviewBackdrop::Light => [255.0f32, 255.0, 255.0],
+                    BgPreviewBackdrop::ChromaGreen => [34.0f32, 200.0, 90.0],
+                };
+                let d = x * 4;
+                out_row[d] = (src_raw[s] as f32 * a + bg[0] * inv_a).round().clamp(0.0, 255.0) as u8;
+                out_row[d + 1] = (src_raw[s + 1] as f32 * a + bg[1] * inv_a).round().clamp(0.0, 255.0) as u8;
+                out_row[d + 2] = (src_raw[s + 2] as f32 * a + bg[2] * inv_a).round().clamp(0.0, 255.0) as u8;
+                out_row[d + 3] = 255;
+            }
+        });
     out
 }
 
@@ -688,5 +519,46 @@ fn box_blur_f32(data: &mut [f32], w: usize, h: usize, radius: usize) {
             sum += tmp[add_y * w + x] - tmp[sub_y * w + x];
             data[y * w + x] = sum / diam;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn bg_mask_refine_and_backdrop_smoke() {
+        let mut img = RgbaImage::from_pixel(12, 12, Rgba([200, 40, 20, 255]));
+        let mut mask = GrayImage::from_pixel(12, 12, Luma([0]));
+        for y in 3..9 {
+            for x in 3..9 {
+                mask.put_pixel(x, y, Luma([255]));
+            }
+        }
+        // Semi-transparent border pixel contaminated with white background
+        img.put_pixel(2, 5, Rgba([255, 255, 255, 255]));
+        mask.put_pixel(2, 5, Luma([128]));
+
+        let eroded = apply_bg_mask(&img, &mask, BgRefineParams { edge_shift: -1, feather: 0.0, contrast: 0.0, defringe: 0.0, invert: false });
+        assert_eq!(eroded.get_pixel(3, 5)[3], 0);
+        assert_eq!(eroded.get_pixel(6, 6)[3], 255);
+
+        let inverted = apply_bg_mask(&img, &mask, BgRefineParams { edge_shift: 0, feather: 0.0, contrast: 0.0, defringe: 0.0, invert: true });
+        assert_eq!(inverted.get_pixel(0, 0)[3], 255);
+        assert_eq!(inverted.get_pixel(6, 6)[3], 0);
+
+        let defringed = apply_bg_mask(&img, &mask, BgRefineParams { edge_shift: 0, feather: 0.0, contrast: 0.0, defringe: 1.0, invert: false });
+        assert!(defringed.get_pixel(2, 5)[2] < 200);
+
+        let comp = composite_preview_backdrop(&eroded, BgPreviewBackdrop::Light);
+        assert_eq!(comp.get_pixel(0, 0), &Rgba([255, 255, 255, 255]));
+        assert_eq!(comp.get_pixel(6, 6), &Rgba([200, 40, 20, 255]));
+
+        // 1x1 edge case with blur + erode
+        let tiny_img = RgbaImage::from_pixel(1, 1, Rgba([10, 20, 30, 255]));
+        let tiny_mask = GrayImage::from_pixel(1, 1, Luma([255]));
+        let tiny_out = apply_bg_mask(&tiny_img, &tiny_mask, BgRefineParams { edge_shift: -2, feather: 2.0, contrast: 0.5, defringe: 0.5, invert: false });
+        assert_eq!(tiny_out.dimensions(), (1, 1));
     }
 }

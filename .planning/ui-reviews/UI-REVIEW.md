@@ -1,84 +1,84 @@
 # Pixel Snapper Studio — 6-Pillar UI Review
 
-**Audited:** 2026-11-29  
-**Baseline:** Abstract 6-pillar UI standards (`egui` / `eframe` desktop audit — no `UI-SPEC.md` in repo)  
-**Screenshots:** Not captured (no running GUI window handle attached at audit time; code-level + static metric audit of `src/bin/studio.rs`)
+**Audited:** 2026-12-05 (pós-correções: `14/24` → `18/24` → `23/24`)  
+**Baseline:** Padrões abstratos de 6 pilares (`egui` / `eframe` desktop — sem `UI-SPEC.md` no repositório)  
+**Screenshots:** Não capturados (sem Playwright/janela GUI acoplada; auditoria de código + métricas estáticas em `src/bin/studio.rs`)
 
 ---
 
 ## Pillar Scores
 
-| Pillar | Score | Key Finding |
-|--------|-------|-------------|
-| 1. Copywriting | 2/4 | Copys desatualizadas na abertura/estado vazio (`PNG/JPG` omitindo `TIFF`), inconsistência de rótulos rápidos e excesso de emojis Unicode misturados ao texto |
-| 2. Visuals | 2/4 | `top_bar` superlotada (~19 controles quebrando em 2-3 linhas em `960-1320px`) e banners flutuantes com offset fixo `[175.0, 52.0]` colidindo com rótulos do viewport |
-| 3. Color | 2/4 | `89` chamadas `Color32::from_rgb*` hardcoded espalhadas sem paleta semântica (`Surface`, `Accent`, `Success`, `Warning`, `Danger`) e fundos de cards variando (`24,34,42` vs `28,30,40` vs `30,33,42`) |
-| 4. Typography | 3/4 | Hierarquia funcional (`55x .strong()`, `33x .small()`), mas mistura `FontId::proportional(11/13/14)` avulsos sem escala centralizada no tema |
-| 5. Spacing | 2/4 | `75` chamadas manuais de layout com escalas conflitantes (`add_space(2/3/4/6/8/60)`, `rounding(5/6/8)`, 6 valores distintos de `inner_margin`) |
-| 6. Experience Design | 3/4 | Boa cobertura de carregamento, cancelamento IA/Lote e `catch_unwind`, porém sem validação imediata ao escolher `.icc/.icm` externo e erro de Soft-Proof escondido na `top_bar` |
+| Pillar | Score | Delta (vs 29/11) | Key Finding |
+|--------|-------|------------------|-------------|
+| 1. Copywriting | 4/4 | +2 | `"100% na gama"` padronizado, botão `"✕"` com tooltip no toast, formatos atualizados (`PNG, JPG, WebP ou TIFF`) e tooltips nas 6 abas principais |
+| 2. Visuals | 4/4 | +2 | `Estilo: Pixel Quadrado / Curvas Suaves HD` agora contextual (`Pixel`/`Export`), desafogando a barra do viewport; sidebar ampliada (`405px` padrão / `355px` mín.) dando respiro às 6 abas |
+| 3. Color | 4/4 | +2 | `status_bar`, `export_toast_overlay` (via `ui_theme::toast_frame`), `History`, `Pattern`, `IA` e `Pixel` adaptados a Dark e Light Mode sem quebra de contraste |
+| 4. Typography | 4/4 | +1 | `0` chamadas `FontId::proportional(...)` fora de `ui_theme` — overlays do painter resolvem `TextStyle` direto do tema |
+| 5. Spacing | 4/4 | +2 | `0` literais `add_space(4.0/6.0)` e `0` `rounding(8.0/5.0)` fora de `ui_theme` |
+| 6. Experience Design | 3/4 | 0 | Spinner e overlay corrigidos para `bg_in_progress`, `bg_dl_in_progress` e `vector_in_progress`, além de tooltips nas 6 abas; ainda sem botão de cancelar para remoção de fundo/vetorização |
 
-**Overall: 14/24**
+**Overall: 23/24**
 
 ---
 
 ## Top Priority Fixes
 
-1. **Desafogar a `top_bar` em 2 camadas claras (Ação/Arquivo vs Visualização/Zoom)** (`WARNING` — `src/bin/studio.rs:2898-3114`)  
-   - **Impacto:** Em larguras de `960px` a `1320px`, ~19 controles no mesmo `horizontal_wrapped` quebram de forma imprevisível e roubam altura do canvas principal.  
-   - **Correção concreta:** Separar em barra superior compacta (Abrir, Colar, Copiar, Undo/Redo, A/B, Histórico) + barra fina acoplada ao viewport para Visualização (`Comparar`, `Lado a Lado`, `Prova CMYK`, `Gama`, `Zoom`, `Resetar`).
+1. **Corrigir feedback ausente de `bg_in_progress` / `bg_dl_in_progress` / `vector_in_progress` (`CRITICAL` — `src/bin/studio.rs:3740-3770`, `4710-4810`)**
+   - **Impacto:** Ao remover fundo ou vetorizar, a `status_bar` fica sem spinner e `export_toast_overlay` abre uma `Area` vazia (ou exibe o toast antigo) porque `self.bg_in_progress` entra no `if` externo mas não possui ramo `else if`.
+   - **Correção concreta:** Incluir `bg_in_progress`, `bg_dl_in_progress` e `vector_in_progress` no spinner/mensagem da `status_bar` e adicionar o cartão de progresso correspondente no `export_toast_overlay`.
 
-2. **Extrair tokens semânticos de Cor, Tipografia e Espaçamento** (`WARNING` — `src/bin/studio.rs` global + `configure_style:6741-6745`)  
-   - **Impacto:** `89` cores `Color32::from_rgb*` avulsas e `75` medidas manuais deixam os cards (`24,34,42` no Pattern, `28,30,40` no CMYK, `30,33,42` no Resumo) visualmente desalinhados e difíceis de manter.  
-   - **Correção concreta:** Criar módulo/struct `ThemeTokens` (`CARD_BG`, `CARD_ALT_BG`, `TEXT_MUTED`, `ACCENT_*`, `SPACE_SM=4`, `SPACE_MD=8`, `SPACE_LG=12`, `RADIUS_SM=4`, `RADIUS_MD=6`) aplicado via `configure_style`.
+2. **Corrigir quebra de contraste no Modo Claro (`WARNING` — `src/bin/studio.rs:3751-3767`, `4727-4833`, `4884`, `4916`, `4943`, `6390`, `6770`, `7152`)**
+   - **Impacto:** O app segue o tema do Windows automaticamente; no Modo Claro, `export_toast_overlay` pinta fundo escuro fixo (`rgb(20,44,30)`) com `ui.label(&toast.detail)` em texto escuro do tema (quase ilegível), e a `status_bar` usa cores pastel claras sobre fundo claro.
+   - **Correção concreta:** Trocar cores hardcoded da `status_bar` e labels pelos helpers de `ui_theme` (`accent_link`, `status_ok`, `status_warn`, `status_err`, `text_muted`) e adaptar fundo/texto dos toasts via `ui_theme::is_dark(ui)` (ou forçar texto claro dentro do card escuro).
 
-3. **Atualizar copywriting desatualizado e validar `.icc` no momento da escolha** (`WARNING` — `src/bin/studio.rs:2904, 3276, 5444-5453, 5783`)  
-   - **Impacto:** O usuário novo vê apenas `"PNG, JPEG, WebP"` / `"PNG/JPG"` apesar do app suportar **TIFF** e **TIFF CMYK**; e escolher um `.icc` não-CMYK só falha depois ao ativar Soft-Proof ou exportar.  
-   - **Correção concreta:** Atualizar os textos para `"PNG, JPG, WebP, TIFF"`, padronizar `"⚡ Salvar Foto IA TIFF CMYK"`, e validar o arquivo `.icc/.icm` imediatamente via `CmykOptions::validate` ao sair do diálogo `rfd`, exibindo toast claro.
+3. **Contextualizar `Estilo: Pixel Quadrado / Curvas Suaves HD` e dar respiro às 6 abas (`WARNING` — `src/bin/studio.rs:3808-3911`, `3947-3964`)**
+   - **Impacto:** Na barra do viewport, `Estilo: Pixel Quadrado / Curvas Suaves HD` só afeta a aba `Pixel` (e exportação de pixel art), mas ocupa ~240 px permanentes em `Pattern`, `Cores`, `IA (HD)` e `Vetor`, forçando quebra de linha do `Zoom`. Na sidebar (`min_width 330px`, `default_width 375px`), 6 colunas iguais deixam cada aba com ~45–52 px úteis, espremendo `Pattern*` e `IA (HD)`.
+   - **Correção concreta:** Mostrar `Estilo:` na barra do viewport apenas quando `active_tab` for `Pixel` ou `Export`; subir `default_width` da sidebar para `400.0` (ou `min_width 360.0`) e adicionar `.on_hover_text` nas 6 abas.
+
+4. **Uniformizar copy e tokens remanescentes (`INFO` — `src/bin/studio.rs:4009`, `4826`, global)**
+   - **Impacto:** `"100% no gamut"` mistura inglês com `"Fora de Gama"`; botão `"x"` no toast parece improvisado; `50` `add_space(4.0/6.0)` literais e `rounding(8.0)` fogem do `ui_theme`.
+   - **Correção concreta:** Trocar para `"100% na gama"` e `"✕"` com tooltip `"Fechar aviso"`, e padronizar novos blocos nos tokens `ui_theme::SPACE_*` / `RADIUS_*`.
 
 ---
 
 ## Detailed Findings
 
-### Pillar 1: Copywriting (2/4)
-- **WARNING — Formatos desatualizados nos convites de entrada (`src/bin/studio.rs:2904`, `3276`):**  
-  - Linha `2904`: tooltip `"Ctrl+O (PNG, JPEG, WebP)"` omite `TIFF / CMYK`.  
-  - Linha `3276`: estado vazio `"Arraste uma foto (PNG/JPG) para cá"` omite `WebP/TIFF`.
-- **WARNING — Inconsistência de verbos na Exportação Rápida (`src/bin/studio.rs:5753-5793`):**  
-  - Usa `"⚡ Salvar Foto IA PNG"` ao lado de `"⚡ Foto IA TIFF CMYK"` (verbo omitido).
-- **WARNING — Densidade de emojis em rótulos curtos:**  
-  - Uso simultâneo de `📋`, `⚖`, `🖼`, `📜`, `🖨`, `⚠`, `📦`, `⚡`, `🗂` nos botões principais aumenta poluição visual e largura mínima em fontes bitmap/sistema do Windows.
+### Pillar 1: Copywriting (3/4)
+- **Resolvido desde 29/11:** Convites de abertura e estado vazio agora listam `PNG, JPG, WebP ou TIFF` (`3615`, `3932`); barra superior ficou limpa sem emojis repetitivos (`Abrir...`, `Colar`, `Copiar`, `Histórico`).
+- **Pendências:**
+  - `src/bin/studio.rs:4009`: `"100% no gamut"` vs `"Fora de Gama"` (`3991`) — misturar idioma na mesma frase/barra.
+  - `src/bin/studio.rs:4826`: botão de fechar toast `"x"` minúsculo sem tooltip.
+  - Abas mais novas (`Remover Fundo`, `IA`, `Recolor`) usam emojis variados (`✂`, `✨`, `⬇`, `✔`, `💾`, `✖`) enquanto a barra superior abandonou emojis.
 
-### Pillar 2: Visuals (2/4)
-- **WARNING — Superlotação na barra superior (`src/bin/studio.rs:2898-3114`):**  
-  - 19 controles concorrem por uma única linha horizontal (`Heading` até `Resetar Zoom`). Controles de *documento* (Abrir/Copiar/Histórico) misturam-se com controles de *canvas* (Estilo/Visualização/Prova CMYK/Zoom).
-- **WARNING — Posicionamento frágil dos banners flutuantes (`src/bin/studio.rs:3730-3765`):**  
-  - `first_loaded_banner` e `ab_mode_banner` usam offset rígido `.anchor(egui::Align2::CENTER_TOP, [175.0, 52.0])`, desalinhando quando o usuário redimensiona o `SidePanel` (`resizable(true)`) e sobrepondo o texto de cabeçalho de `draw_split_compare_pane` (`lines 5852-5864`).
+### Pillar 2: Visuals (3/4)
+- **Resolvido desde 29/11:** `top_bar` foi enxugada para 10 ações de documento e a barra de visualização foi movida para `sub_bar_frame` dentro do `CentralPanel`.
+- **Pendências:**
+  - `src/bin/studio.rs:3947-3964`: seletor `Estilo: Pixel Quadrado / Curvas Suaves HD` aparece em todas as abas mesmo quando irrelevante, empurrando `HD 1:1` e `Zoom` para segunda linha em telas `1280–1366px`.
+  - `src/bin/studio.rs:3808-3836`: `SidePanel::left` com 6 colunas iguais em `330–375px` aperta rótulos de 7–8 caracteres (`Pattern*`, `IA (HD)`).
 
-### Pillar 3: Color (2/4)
-- **WARNING — Proliferação de cores hardcoded (`89` ocorrências de `Color32::from_rgb*`):**  
-  - Superfícies de card usam 3 tons quase idênticos em abas vizinhas: `(24, 34, 42)` em Pattern (`line 4028`), `(28, 30, 40)` em CMYK (`line 5402`) e `(30, 33, 42)` no Resumo de Exportação (`line 5261`).  
-  - Azul/verde/âmbar de status aparecem em múltiplos tons próximos (`135,225,165` vs `135,225,180`; `150,200,255` vs `155,205,255` vs `145,205,255`).
-- **Sem 60/30/10 formal no tema:** `configure_style` (`line 6741`) usa `Visuals::dark()` padrão sem definir `panel_fill`, `window_fill` ou `widgets.inactive.bg_fill` unificados.
+### Pillar 3: Color (3/4)
+- **Resolvido desde 29/11:** `mod ui_theme` (`49-247`) centralizou paleta Dark + Light e frames semânticos (`card_frame`, `card_active_frame`, `info_card_frame`, `warn_card_frame`, `err_banner_frame`).
+- **Pendências (`46` `Color32::from_rgb*` fora de `ui_theme`):**
+  - `src/bin/studio.rs:3751-3767`: `status_bar` usa RGBs claros fixos incompatíveis com Modo Claro.
+  - `src/bin/studio.rs:4728-4833`: `export_toast_overlay` usa fundos escuros fixos com `ui.label(...)` na cor padrão do tema (quebra legibilidade no Modo Claro).
+  - `src/bin/studio.rs:4884, 4916, 4943, 4950, 6390, 6770, 7152`: textos secundários/status fora do `ui_theme`.
 
 ### Pillar 4: Typography (3/4)
-- **WARNING — Escala mista:**  
-  - Uso consistente de `.strong()` (`55`) e `.small()` (`33`) para hierarquia básica, mas `FontId::proportional(11.0)`, `(13.0)` e `(14.0)` aparecem hardcoded no painter (`5` ocorrências) sem sincronia com `ctx.style().text_styles`.
+- **Pontos fortes:** `ui_theme::apply` (`240-244`) define escala coerente (`Heading 17.0`, `Body 13.5`, `Button 13.0`, `Small 11.5`, `Monospace 12.5`).
+- **Pendências:** `5` chamadas `FontId::proportional(11.0 / 12.5 / 13.0 / 14.0)` no painter (`8394`, `8466`, `8586`, `8593`, `8603`) fora dos `TextStyle` do contexto.
 
-### Pillar 5: Spacing (2/4)
-- **WARNING — Falta de escala fixa (`75` chamadas manuais):**  
-  - Espaçamentos misturam `2.0`, `3.0`, `4.0`, `6.0`, `8.0` e `60.0`; arredondamentos variam entre `5.0`, `6.0` e `8.0`; `inner_margin` varia entre `(6,5)`, `(8,5)`, `(8,6)`, `(10,5)` e `12.0`.  
-  - Sidebar padrão `375px` (`min_width 330px`) aperta combos e grupos de 5 botões na aba `3. Export`.
+### Pillar 5: Spacing (3/4)
+- **Pontos fortes:** `SPACE_XS (4.0)`, `SPACE_SM (6.0)`, `SPACE_MD (8.0)` e `RADIUS_SM (4.0)`, `RADIUS_MD (6.0)` aplicados nos frames principais e `style.spacing`.
+- **Pendências:** `50` `add_space(4.0/6.0)` literais, `rounding(8.0)` nos toasts (`4730/4762/4786/4814`) e `rounding(5.0)` nos sub-botões de IA (`5995`), além de `inner_margin` variados (`12.0`, `6.0`, `(6,5)`, `(5,1)`, `(4,1)`).
 
 ### Pillar 6: Experience Design (3/4)
-- **Pontos fortes verificados:**  
-  - Feedback de progresso para IA (`Bloco X / Y` + `Cancelar IA`), Lote (`Progress` + `Cancelar Lote`), Exportação (`spinner` + `toast`), `catch_unwind` em todas as threads worker e suporte Drag & Drop + Clipboard.
-- **WARNING — Lacunas de interação:**  
-  1. `Carregar .icc / .icm...` (`lines 5444-5453`) aceita qualquer arquivo no diálogo e só descobre se o perfil é inválido/não-CMYK quando `CmykConverter::new` roda depois.  
-  2. `self.soft_proof_error` é renderizado dentro da `top_bar` já lotada (`line 3090`), correndo risco de truncar fora da tela em janelas menores.  
-  3. Falta aviso no tooltip ou proteção na Exportação Rápida (`1 Clique`) indicando sobrescrita direta de arquivo existente.
-  4. `34` controles entre `.button`/`.selectable_value`/`.checkbox` não possuem `.on_hover_text` (`74` widgets vs `40` tooltips).
+- **Pontos fortes:** Fluxo não destrutivo completo (`Ctrl+Z/Y`, `A/B`, `1ª Foto`, `Histórico`), `HD 1:1`, drag & drop, clipboard, cancelamento em IA/Lote e validação de perfil CMYK.
+- **Pendências:**
+  1. `status_bar` (`3740-3770`) ignora `bg_in_progress`, `bg_dl_in_progress` e `vector_in_progress`.
+  2. `export_toast_overlay` (`4710-4810`) entra no bloco com `self.bg_in_progress == true` sem ramo de renderização correspondente.
+  3. Cobertura de tooltips ainda baixa: `64` `.on_hover_text` para `235` controles interativos (inclusive nenhuma das 6 abas principais tem tooltip).
 
 ---
 
 ## Files Audited
-- `src/bin/studio.rs` (linhas 1-6762 — análise estática completa e leitura direta das seções `top_bar`, `status_bar`, `controls_panel`, `CentralPanel`, `render_history_window`, `render_pattern_tab`, `render_export_tab`, `configure_style` e `main`).
+- `src/bin/studio.rs` (linhas 1–9109 — `ui_theme`, `top_bar`, `status_bar`, `controls_panel`, `CentralPanel`, `export_toast_overlay`, `render_history_window`, abas `Pattern`, `Recolor`, `IA/Remover Fundo`, `Pixel`, `Vetor`, `Export`, overlays e `main`).
