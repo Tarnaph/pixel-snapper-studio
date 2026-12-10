@@ -1,6 +1,6 @@
 [package]
 name = "spritefusion-pixel-snapper"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 autobins = false
 description = "Desktop Studio & CLI for pixel snapping, ONNX AI super-resolution, seamless pattern tiling, smooth vectorization, TIFF & ICC CMYK print export."

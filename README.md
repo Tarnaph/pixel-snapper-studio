@@ -15,6 +15,7 @@ Aplicativo desktop (**GUI em `eframe`/`egui`**) e ferramenta **CLI** em Rust par
 - Extração perceptual de grupos de cores com proteção automática de fundos claros/papel, conta-gotas direto na imagem e presets das combinações de cores **Sanzo Wada**.
 
 ### 2. IA (HD): Super-Resolução & Remoção de Fundo (ONNX + GPU DirectML / CPU)
+- **Nitidez Rápida Nativa (1x, sem IA):** filtro `UnsharpMask` paralelo direto em Rust (no Studio, em Lote e via `--unsharp` no CLI) para dar nitidez em poucos segundos mantendo o tamanho original (inclusive 8K).
 - **Super-Resolução:** processamento por blocos (*tiles*) configuráveis (`128`–`512 px`) com sobreposição suave, descoberta automática de modelos `.onnx` em `models/` (ou `%LOCALAPPDATA%\PixelSnapperStudio\models`) e download integrado em 1 clique (`Nomos2 HQ`, `NMKD Siax`, `ClearReality V1`, `UltraSharp V2`, `PurePhoto`, `Remacri`, `RealESRGAN`, `Upscayl Digital Art`). Ajustes pós-IA ao vivo: força de mistura, nitidez, brilho, contraste e saturação.
 - **Remoção de Fundo com IA:** download em 1 clique de modelos curados (**BiRefNet Lite**, **RMBG 1.4**, **BiRefNet Full**), recorte em resolução cheia e ajuste fino das bordas ao vivo em **HD 1:1** (*Encolher/Expandir*, *Feather*, *Corte Firme*, *Descontaminar Borda*, *Inverter máscara*) com fundo de preview configurável e exportação direta em PNG transparente.
 
@@ -30,13 +31,13 @@ Aplicativo desktop (**GUI em `eframe`/`egui`**) e ferramenta **CLI** em Rust par
   - Conversão em **Colorimétrico Relativo + BPC** (*Black Point Compensation*) ou **Perceptual**, com achatamento de transparência na cor do papel.
   - Leitura nativa de arquivos **TIFF CMYK** no Studio, Lote e CLI.
 - **Soft-Proofing CMYK em tempo real:** simulação na tela das cores impressas e destaque visual de áreas **Fora de Gama** (*Out-of-Gamut*).
-- **Fluxo completo no Studio:** tema automático **Claro / Escuro**, visualizador **HD 1:1 (até 4096 px)**, histórico não destrutivo (`Ctrl+Z`/`Ctrl+Y`), comparação **A/B (`B`)**, **1ª Foto (`F`)**, `Ctrl+V`/`Ctrl+C`, recorte, rotação `90°`, repetição de tile (`1×1`, `2×2`, `3×3`) e processamento em **Lote**.
+- **Fluxo completo no Studio:** tema automático **Claro / Escuro**, visualizador **HD 1:1 (até 4096 px)**, rodapé fixo **⚡ Exportar Rápido** em 1 clique (`PNG`, `JPG`, `TIFF` / `TIFF CMYK`, `SVG`), histórico não destrutivo (`Ctrl+Z`/`Ctrl+Y`), comparação **A/B (`B`)**, **1ª Foto (`F`)**, `Ctrl+V`/`Ctrl+C`, recorte, rotação `90°`, repetição de tile (`1×1`, `2×2`, `3×3`) e processamento em **Lote**.
 
 ---
 
 ## Instalação (Windows)
 
-Baixe o instalador na página de [Releases](https://github.com/Tarnaph/pixel-snapper-studio/releases) (`PixelSnapperStudio-Setup-1.2.0.exe`), que instala o **Pixel Snapper Studio**, o **CLI**, `DirectML.dll` e os modelos `.onnx` configurados.
+Baixe o instalador na página de [Releases](https://github.com/Tarnaph/pixel-snapper-studio/releases) (`PixelSnapperStudio-Setup-1.2.1.exe`), que instala o **Pixel Snapper Studio**, o **CLI**, `DirectML.dll` e os modelos `.onnx` configurados.
 
 ---
 

@@ -3,6 +3,8 @@ use rand::prelude::*;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, WeightedIndex};
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 use crate::{PixelSnapperError, Result};
@@ -971,6 +973,180 @@ fn scale2x_epx(img: &RgbaImage) -> RgbaImage {
     out
 }
 
+/// Parameters for fast native Gaussian Unsharp Mask sharpening (1x, no AI).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UnsharpMaskParams {
+    /// Gaussian blur radius in pixels (`0.1..=10.0`).
+    pub radius: f32,
+    /// Sharpening strength percentage (`0.0..=500.0`, e.g. `140.0` = `140%`).
+    pub percent: f32,
+    /// Minimum pixel difference (`0..=255`) before sharpening is applied.
+    pub threshold: u8,
+}
+
+impl Default for UnsharpMaskParams {
+    fn default() -> Self {
+        Self {
+            radius: 2.0,
+            percent: 140.0,
+            threshold: 2,
+        }
+    }
+}
+
+/// Applies a fast, multi-threaded separable Gaussian Unsharp Mask to `img`,
+/// preserving the original alpha channel and dimensions.
+pub fn unsharp_mask_rgba(img: &RgbaImage, params: UnsharpMaskParams) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let percent = if params.percent.is_finite() {
+        params.percent.clamp(0.0, 500.0)
+    } else {
+        0.0
+    };
+    if w < 2 || h < 2 || percent <= 0.01 {
+        return img.clone();
+    }
+
+    let sigma = if params.radius.is_finite() {
+        params.radius.clamp(0.1, 10.0)
+    } else {
+        2.0
+    };
+    let half_k = ((sigma * 2.5).ceil() as usize).max(1);
+    let k_len = half_k * 2 + 1;
+    let denom = 2.0f64 * (sigma as f64) * (sigma as f64);
+    let mut raw_w = Vec::with_capacity(k_len);
+    let mut sum_w = 0.0f64;
+    for d in -(half_k as isize)..=(half_k as isize) {
+        let weight = (-((d * d) as f64) / denom).exp();
+        raw_w.push(weight);
+        sum_w += weight;
+    }
+
+    const KERNEL_SCALE: i32 = 1 << 14;
+    let mut weights: Vec<i32> = raw_w
+        .iter()
+        .map(|&wt| ((wt / sum_w) * KERNEL_SCALE as f64).round() as i32)
+        .collect();
+    let actual_sum: i32 = weights.iter().sum();
+    weights[half_k] += KERNEL_SCALE - actual_sum;
+
+    let wu = w as usize;
+    let hu = h as usize;
+    let src_raw = img.as_raw();
+    let src_stride = wu * 4;
+    let rgb_stride = wu * 3;
+    let mut h_buf = vec![0u16; hu * rgb_stride];
+
+    let process_h_row = |y: usize, h_row: &mut [u16]| {
+        let src_row = &src_raw[y * src_stride..(y + 1) * src_stride];
+        for x in 0..wu {
+            let mut ar = 0i32;
+            let mut ag = 0i32;
+            let mut ab = 0i32;
+            if x >= half_k && x + half_k < wu {
+                let start = (x - half_k) * 4;
+                for (k, &wt) in weights.iter().enumerate() {
+                    let off = start + k * 4;
+                    ar += src_row[off] as i32 * wt;
+                    ag += src_row[off + 1] as i32 * wt;
+                    ab += src_row[off + 2] as i32 * wt;
+                }
+            } else {
+                for (k, &wt) in weights.iter().enumerate() {
+                    let sx = (x as isize + k as isize - half_k as isize).clamp(0, wu as isize - 1)
+                        as usize;
+                    let off = sx * 4;
+                    ar += src_row[off] as i32 * wt;
+                    ag += src_row[off + 1] as i32 * wt;
+                    ab += src_row[off + 2] as i32 * wt;
+                }
+            }
+            let dst_off = x * 3;
+            h_row[dst_off] = ((ar + (1 << 9)) >> 10).clamp(0, 4080) as u16;
+            h_row[dst_off + 1] = ((ag + (1 << 9)) >> 10).clamp(0, 4080) as u16;
+            h_row[dst_off + 2] = ((ab + (1 << 9)) >> 10).clamp(0, 4080) as u16;
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    h_buf
+        .par_chunks_exact_mut(rgb_stride)
+        .enumerate()
+        .for_each(|(y, h_row)| process_h_row(y, h_row));
+    #[cfg(target_arch = "wasm32")]
+    h_buf
+        .chunks_exact_mut(rgb_stride)
+        .enumerate()
+        .for_each(|(y, h_row)| process_h_row(y, h_row));
+
+    let factor = (percent / 100.0 * 1024.0).round() as i32;
+    let thresh_16 = (params.threshold as i32) << 4;
+    let mut out = RgbaImage::new(w, h);
+
+    let process_v_row = |y: usize, dst_row: &mut [u8]| {
+        let src_row = &src_raw[y * src_stride..(y + 1) * src_stride];
+        let mut row_bases = [0usize; 64];
+        let small_k = k_len <= row_bases.len();
+        let mut heap_bases = Vec::new();
+        let bases: &mut [usize] = if small_k {
+            &mut row_bases[..k_len]
+        } else {
+            heap_bases.resize(k_len, 0);
+            &mut heap_bases
+        };
+        for (k, base) in bases.iter_mut().enumerate() {
+            let sy = (y as isize + k as isize - half_k as isize).clamp(0, hu as isize - 1) as usize;
+            *base = sy * rgb_stride;
+        }
+
+        for x in 0..wu {
+            let mut ar = 0i32;
+            let mut ag = 0i32;
+            let mut ab = 0i32;
+            let h_col = x * 3;
+            for (k, &wt) in weights.iter().enumerate() {
+                let off = bases[k] + h_col;
+                ar += h_buf[off] as i32 * wt;
+                ag += h_buf[off + 1] as i32 * wt;
+                ab += h_buf[off + 2] as i32 * wt;
+            }
+            let px_off = x * 4;
+            let blurs = [
+                (ar + (1 << 13)) >> 14,
+                (ag + (1 << 13)) >> 14,
+                (ab + (1 << 13)) >> 14,
+            ];
+            for c in 0..3 {
+                let orig = src_row[px_off + c];
+                let orig_16 = (orig as i32) << 4;
+                let diff_16 = orig_16 - blurs[c];
+                dst_row[px_off + c] = if diff_16.abs() >= thresh_16 {
+                    let round_bias = if diff_16 >= 0 { 512 } else { -512 };
+                    let delta = (diff_16 * factor + round_bias) >> 10;
+                    ((orig_16 + delta + 8) >> 4).clamp(0, 255) as u8
+                } else {
+                    orig
+                };
+            }
+            dst_row[px_off + 3] = src_row[px_off + 3];
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    out.as_mut()
+        .par_chunks_exact_mut(src_stride)
+        .enumerate()
+        .for_each(|(y, dst_row)| process_v_row(y, dst_row));
+    #[cfg(target_arch = "wasm32")]
+    out.as_mut()
+        .chunks_exact_mut(src_stride)
+        .enumerate()
+        .for_each(|(y, dst_row)| process_v_row(y, dst_row));
+
+    out
+}
+
 /// Upscales pixel art with edge-directed diagonal smoothing (EPX / Scale2x passes),
 /// eliminating jagged staircases while keeping exact palette colors and crisp edges.
 pub fn upscale_smooth_hd(img: &RgbaImage, scale: u32) -> RgbaImage {
@@ -1057,5 +1233,31 @@ mod tests {
         img.put_pixel(2, 2, Rgba([250, 200, 50, 255]));
         let cleaned = despeckle_image(&img, 1);
         assert_eq!(cleaned.get_pixel(2, 2).0, [20, 40, 80, 255]);
+    }
+
+    #[test]
+    fn unsharp_mask_enhances_edge_and_preserves_flat_and_alpha() {
+        let mut img = RgbaImage::from_pixel(16, 16, Rgba([100, 100, 100, 180]));
+        for y in 0..16 {
+            for x in 8..16 {
+                img.put_pixel(x, y, Rgba([160, 160, 160, 220]));
+            }
+        }
+        let sharp = unsharp_mask_rgba(
+            &img,
+            UnsharpMaskParams {
+                radius: 1.5,
+                percent: 150.0,
+                threshold: 2,
+            },
+        );
+        assert_eq!(sharp.dimensions(), (16, 16));
+        assert_eq!(sharp.get_pixel(0, 0).0, [100, 100, 100, 180]);
+        assert_eq!(sharp.get_pixel(15, 0).0, [160, 160, 160, 220]);
+        // Edge pixels should increase contrast while preserving alpha
+        assert!(sharp.get_pixel(7, 8).0[0] < 100);
+        assert_eq!(sharp.get_pixel(7, 8).0[3], 180);
+        assert!(sharp.get_pixel(8, 8).0[0] > 160);
+        assert_eq!(sharp.get_pixel(8, 8).0[3], 220);
     }
 }

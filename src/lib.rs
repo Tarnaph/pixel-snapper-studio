@@ -39,10 +39,11 @@ use wasm_bindgen::prelude::*;
 /// Output file format selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OutputFormat {
-    /// Infers SVG/PDF/TIFF from extension, otherwise PNG.
+    /// Infers SVG/PDF/TIFF/JPG from extension, otherwise PNG.
     #[default]
     Auto,
     Png,
+    Jpg,
     Tiff,
     Svg,
     Pdf,
@@ -53,11 +54,12 @@ impl OutputFormat {
         match value.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "png" => Ok(Self::Png),
+            "jpg" | "jpeg" => Ok(Self::Jpg),
             "tif" | "tiff" => Ok(Self::Tiff),
             "svg" => Ok(Self::Svg),
             "pdf" => Ok(Self::Pdf),
             _ => Err(PixelSnapperError::InvalidInput(format!(
-                "invalid --format '{}': expected auto, png, tif, svg, or pdf",
+                "invalid --format '{}': expected auto, png, jpg, tif, svg, or pdf",
                 value
             ))),
         }
@@ -73,6 +75,8 @@ impl OutputFormat {
                     Self::Pdf
                 } else if lower.ends_with(".tif") || lower.ends_with(".tiff") {
                     Self::Tiff
+                } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                    Self::Jpg
                 } else {
                     Self::Png
                 }
@@ -109,6 +113,11 @@ pub struct Config {
     pub tile_repeat: (u32, u32),
     pub(crate) color_space: ColorSpaceMode,
     pub(crate) cmyk: CmykOptions,
+    pub jpeg_quality: u8,
+    pub unsharp: bool,
+    pub unsharp_radius: f32,
+    pub unsharp_percent: f32,
+    pub unsharp_threshold: u8,
     #[cfg(not(target_arch = "wasm32"))]
     ai_upscale_model: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -180,6 +189,11 @@ impl Default for Config {
             tile_repeat: (1, 1),
             color_space: ColorSpaceMode::Rgb,
             cmyk: CmykOptions::default(),
+            jpeg_quality: 95,
+            unsharp: false,
+            unsharp_radius: 2.0,
+            unsharp_percent: 140.0,
+            unsharp_threshold: 2,
             #[cfg(not(target_arch = "wasm32"))]
             ai_upscale_model: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -270,6 +284,11 @@ pub struct BatchConfig {
     pub tile_repeat: (u32, u32),
     pub color_space: ColorSpaceMode,
     pub cmyk: CmykOptions,
+    pub jpeg_quality: u8,
+    pub unsharp: bool,
+    pub unsharp_radius: f32,
+    pub unsharp_percent: f32,
+    pub unsharp_threshold: u8,
     pub ai_upscale_model: Option<String>,
     pub ai_only: bool,
     pub ai_backend: upscale_ai::AiBackend,
@@ -309,6 +328,11 @@ impl From<&Config> for BatchConfig {
             tile_repeat: config.tile_repeat,
             color_space: config.color_space,
             cmyk: config.cmyk.clone(),
+            jpeg_quality: config.jpeg_quality,
+            unsharp: config.unsharp,
+            unsharp_radius: config.unsharp_radius,
+            unsharp_percent: config.unsharp_percent,
+            unsharp_threshold: config.unsharp_threshold,
             ai_upscale_model: config.ai_upscale_model.clone(),
             ai_only: config.ai_only,
             ai_backend: config.ai_backend,
@@ -348,6 +372,11 @@ impl From<&BatchConfig> for Config {
             tile_repeat: config.tile_repeat,
             color_space: config.color_space,
             cmyk: config.cmyk.clone(),
+            jpeg_quality: config.jpeg_quality,
+            unsharp: config.unsharp,
+            unsharp_radius: config.unsharp_radius,
+            unsharp_percent: config.unsharp_percent,
+            unsharp_threshold: config.unsharp_threshold,
             ai_upscale_model: config.ai_upscale_model.clone(),
             ai_only: config.ai_only,
             ai_backend: config.ai_backend,
@@ -469,7 +498,8 @@ fn print_cli_help() {
             "  --pixel-size <PIXELS>         Override auto-detected pixel size\n",
             "  --palette <HEX,...>           Comma-separated 6-digit hex colors\n",
             "  --all-colors                  Keep all colors without quantization\n",
-            "  --format <FMT>                Output format: auto, png, tif, svg, pdf [default: auto]\n",
+            "  --format <FMT>                Output format: auto, png, jpg, tif, svg, pdf [default: auto]\n",
+            "  --jpeg-quality <10..100>      JPEG output quality [default: 95]\n",
             "  --svg-style <STYLE>           Vector/upscale style: squares, smooth [default: squares]\n",
             "  --svg-smooth-passes <0..4>    Bezier curve smoothing passes [default: 1]\n",
             "  --svg-simplify <0.0..1.0>     RDP node simplification tolerance [default: 0.0]\n",
@@ -491,6 +521,11 @@ fn print_cli_help() {
             "  --ai-brightness <-0.5..0.5>   Post-AI brightness offset [default: 0.0]\n",
             "  --ai-contrast <0.5..2.0>      Post-AI contrast multiplier [default: 1.0]\n",
             "  --ai-saturation <0.0..2.0>    Post-AI saturation multiplier [default: 1.0]\n\n",
+            "FAST NATIVE SHARPENING (1x UNSHARP MASK, NO AI):\n",
+            "  --unsharp                     Apply fast native Gaussian Unsharp Mask (1x)\n",
+            "  --unsharp-radius <0.1..10.0>  Gaussian blur radius in px [default: 2.0]\n",
+            "  --unsharp-percent <0..500>    Sharpening strength in % [default: 140]\n",
+            "  --unsharp-threshold <0..255>  Edge threshold [default: 2]\n\n",
             "PATTERN BUILDER (OFFLINE SEAMLESS TILING):\n",
             "  --pattern <AXIS>              off, h, v, both [default: off]\n",
             "  --pattern-method <M>          quilt, blend, mirror, brick, halfdrop, offset [default: quilt]\n",
@@ -544,6 +579,38 @@ fn encode_raster_output(
 ) -> Result<Vec<u8>> {
     if resolved_format == OutputFormat::Tiff && config.color_space == ColorSpaceMode::Cmyk {
         return encode_cmyk_tiff(rgba, &config.cmyk).map_err(PixelSnapperError::ProcessingError);
+    }
+    if resolved_format == OutputFormat::Jpg {
+        let (w, h) = rgba.dimensions();
+        let [bg_r, bg_g, bg_b] = config.cmyk.paper_color;
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        for p in rgba.pixels() {
+            let a = p[3];
+            if a == 255 {
+                rgb.push(p[0]);
+                rgb.push(p[1]);
+                rgb.push(p[2]);
+            } else if a == 0 {
+                rgb.push(bg_r);
+                rgb.push(bg_g);
+                rgb.push(bg_b);
+            } else {
+                let af = a as f32 / 255.0;
+                let inv = 1.0 - af;
+                rgb.push((p[0] as f32 * af + bg_r as f32 * inv).round().clamp(0.0, 255.0) as u8);
+                rgb.push((p[1] as f32 * af + bg_g as f32 * inv).round().clamp(0.0, 255.0) as u8);
+                rgb.push((p[2] as f32 * af + bg_b as f32 * inv).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut bytes,
+            config.jpeg_quality.clamp(10, 100),
+        );
+        encoder
+            .encode(&rgb, w, h, image::ColorType::Rgb8)
+            .map_err(PixelSnapperError::ImageError)?;
+        return Ok(bytes);
     }
     let img_fmt = if resolved_format == OutputFormat::Tiff {
         image::ImageFormat::Tiff
@@ -638,6 +705,36 @@ fn process_image_common(input_bytes: &[u8], config: Option<Config>) -> Result<Pr
     } else {
         img
     };
+
+    let img = if config.unsharp {
+        let params = photo::UnsharpMaskParams {
+            radius: config.unsharp_radius,
+            percent: config.unsharp_percent,
+            threshold: config.unsharp_threshold,
+        };
+        let sharpened = photo::unsharp_mask_rgba(&img.to_rgba8(), params);
+        if !config.photo_mode {
+            let (rx, ry) = (config.tile_repeat.0.max(1), config.tile_repeat.1.max(1));
+            let final_rgba = if rx > 1 || ry > 1 {
+                tile_rgba(&sharpened, rx, ry)
+            } else {
+                sharpened
+            };
+            let (gw, gh) = final_rgba.dimensions();
+            let resolved_fmt = config.output_format.resolve(&config.output_path);
+            let bytes = encode_raster_output(&final_rgba, resolved_fmt, &config)?;
+            return Ok(ProcessedImage {
+                output_bytes: bytes,
+                pixel_size: 1.0,
+                pixel_size_override: false,
+                output_width: gw,
+                output_height: gh,
+            });
+        }
+        image::DynamicImage::ImageRgba8(sharpened)
+    } else {
+        img
+    };
     let (width, height) = img.dimensions();
 
     validate_image_dimensions(width, height)?;
@@ -658,7 +755,9 @@ fn process_image_common(input_bytes: &[u8], config: Option<Config>) -> Result<Pr
         let effective_dither = match config.dither {
             DitherMode::Auto => match resolved_format {
                 OutputFormat::Svg | OutputFormat::Pdf => DitherMode::None,
-                OutputFormat::Png | OutputFormat::Tiff | OutputFormat::Auto => DitherMode::Bayer4,
+                OutputFormat::Png | OutputFormat::Jpg | OutputFormat::Tiff | OutputFormat::Auto => {
+                    DitherMode::Bayer4
+                }
             },
             explicit => explicit,
         };
@@ -713,7 +812,7 @@ fn process_image_common(input_bytes: &[u8], config: Option<Config>) -> Result<Pr
     let output_bytes = match resolved_format {
         OutputFormat::Svg => image_to_svg(&output_img, svg_opts).into_bytes(),
         OutputFormat::Pdf => image_to_pdf(&output_img, SvgOptions { crisp_edges: false, ..svg_opts }),
-        OutputFormat::Png | OutputFormat::Tiff | OutputFormat::Auto => {
+        OutputFormat::Png | OutputFormat::Jpg | OutputFormat::Tiff | OutputFormat::Auto => {
             let scaled_img = match config.svg_style {
                 SvgStyle::SmoothCurves => render_smooth_vector_png_with_options(&output_img, svg_opts)?,
                 SvgStyle::Orthogonal => upscale_nearest(&output_img, scale),
@@ -1138,6 +1237,44 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
             "--ai-saturation" => {
                 let val = next_val(args, i, "--ai-saturation")?;
                 config.ai_tone.saturation = parse_f32_finite(&val, "--ai-saturation")?.clamp(0.0, 2.0);
+                i += 2;
+            }
+            "--jpeg-quality" => {
+                let val = next_val(args, i, "--jpeg-quality")?;
+                let q = val.parse::<u8>().map_err(|_| {
+                    PixelSnapperError::InvalidInput(format!(
+                        "invalid --jpeg-quality '{}': expected 10..100",
+                        val
+                    ))
+                })?;
+                config.jpeg_quality = q.clamp(10, 100);
+                i += 2;
+            }
+            "--unsharp" => {
+                config.unsharp = true;
+                i += 1;
+            }
+            "--unsharp-radius" => {
+                let val = next_val(args, i, "--unsharp-radius")?;
+                config.unsharp_radius = parse_f32_finite(&val, "--unsharp-radius")?.clamp(0.1, 10.0);
+                config.unsharp = true;
+                i += 2;
+            }
+            "--unsharp-percent" => {
+                let val = next_val(args, i, "--unsharp-percent")?;
+                config.unsharp_percent = parse_f32_finite(&val, "--unsharp-percent")?.clamp(0.0, 500.0);
+                config.unsharp = true;
+                i += 2;
+            }
+            "--unsharp-threshold" => {
+                let val = next_val(args, i, "--unsharp-threshold")?;
+                config.unsharp_threshold = val.parse::<u8>().map_err(|_| {
+                    PixelSnapperError::InvalidInput(format!(
+                        "invalid --unsharp-threshold '{}': expected 0..255",
+                        val
+                    ))
+                })?;
+                config.unsharp = true;
                 i += 2;
             }
             "--svg-smooth-passes" => {
@@ -1589,6 +1726,7 @@ fn print_processed_image(
         OutputFormat::Svg => "SVG vector",
         OutputFormat::Pdf => "PDF vector",
         OutputFormat::Tiff => "TIFF",
+        OutputFormat::Jpg => "JPEG",
         OutputFormat::Png | OutputFormat::Auto => "PNG",
     };
     if scale > 1 {
@@ -1668,6 +1806,7 @@ fn get_output_path(
         OutputFormat::Svg => "svg",
         OutputFormat::Pdf => "pdf",
         OutputFormat::Tiff => "tif",
+        OutputFormat::Jpg => "jpg",
         OutputFormat::Png | OutputFormat::Auto => "png",
     };
 
@@ -2660,5 +2799,50 @@ mod cli_tests {
         assert_eq!(dec.dimensions().unwrap(), (16, 16));
         let reopened = load_dynamic_image_from_memory(&res.output_bytes).unwrap();
         assert_eq!(reopened.dimensions(), (16, 16));
+    }
+
+    #[test]
+    fn unsharp_cli_outputs_1x_jpeg_without_pixelization() {
+        let mut src = RgbaImage::from_pixel(24, 24, Rgba([90, 110, 130, 255]));
+        for y in 0..24 {
+            for x in 12..24 {
+                src.put_pixel(x, y, Rgba([180, 190, 200, 255]));
+            }
+        }
+        let mut input_bytes = Vec::new();
+        src.write_to(
+            &mut std::io::Cursor::new(&mut input_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+        let cmd = parse_cli_args(&args(&[
+            "in.png",
+            "out.jpg",
+            "--unsharp",
+            "--unsharp-radius",
+            "1.5",
+            "--unsharp-percent",
+            "160",
+            "--unsharp-threshold",
+            "1",
+            "--jpeg-quality",
+            "92",
+        ]))
+        .unwrap();
+        let CliCommand::Run(cfg) = cmd else {
+            panic!("expected Run");
+        };
+        assert!(cfg.unsharp);
+        assert!((cfg.unsharp_radius - 1.5).abs() < 1e-6);
+        assert!((cfg.unsharp_percent - 160.0).abs() < 1e-6);
+        assert_eq!(cfg.unsharp_threshold, 1);
+        assert_eq!(cfg.jpeg_quality, 92);
+
+        let res = process_image_common(&input_bytes, Some(cfg)).unwrap();
+        assert_eq!((res.output_width, res.output_height), (24, 24));
+        assert_eq!(OutputFormat::Auto.resolve("out.jpg"), OutputFormat::Jpg);
+        let decoded = image::load_from_memory(&res.output_bytes).unwrap();
+        assert_eq!(decoded.dimensions(), (24, 24));
     }
 }

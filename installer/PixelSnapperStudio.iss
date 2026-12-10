@@ -1,6 +1,6 @@
 ; Pixel Snapper Studio - Inno Setup 6 Installer Script
 #define AppName "Pixel Snapper Studio"
-#define AppVersion "1.2.0"
+#define AppVersion "1.2.1"
 #define AppPublisher "Pixel Snapper"
 #define AppExe "spritefusion-pixel-snapper-studio.exe"
 #define CliExe "spritefusion-pixel-snapper.exe"

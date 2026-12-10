@@ -17,7 +17,8 @@ use spritefusion_pixel_snapper::pattern::{
     PatternMethod, PatternParams,
 };
 use spritefusion_pixel_snapper::photo::{
-    despeckle_image, process_photo, upscale_nearest, DitherMode, PhotoOptions,
+    despeckle_image, process_photo, unsharp_mask_rgba, upscale_nearest, DitherMode, PhotoOptions,
+    UnsharpMaskParams,
 };
 use spritefusion_pixel_snapper::recolor::{
     apply_recolor_rgba, extract_recolor_groups, RecolorGroup, RecolorParams,
@@ -726,12 +727,16 @@ struct PersistedSettings {
     ai_backend: AiBackend,
     ai_model_scales: HashMap<String, Option<u32>>,
     quick_export_dir: Option<PathBuf>,
+    quick_export_format: QuickExportFormat,
     export_scale: u32,
     jpeg_quality: u8,
     export_tile_repeat: ExportTileRepeat,
     color_space_mode: ColorSpaceMode,
     cmyk_options: CmykOptions,
     preview_full_res: bool,
+    unsharp_radius: f32,
+    unsharp_percent: f32,
+    unsharp_threshold: u8,
 }
 
 impl Default for PersistedSettings {
@@ -744,12 +749,16 @@ impl Default for PersistedSettings {
             ai_backend: AiBackend::Auto,
             ai_model_scales: HashMap::new(),
             quick_export_dir: None,
+            quick_export_format: QuickExportFormat::Png,
             export_scale: 6,
             jpeg_quality: 95,
             export_tile_repeat: ExportTileRepeat::Single1x1,
             color_space_mode: ColorSpaceMode::Rgb,
             cmyk_options: CmykOptions::default(),
             preview_full_res: true,
+            unsharp_radius: 2.0,
+            unsharp_percent: 140.0,
+            unsharp_threshold: 2,
         }
     }
 }
@@ -807,6 +816,13 @@ fn load_studio_settings() -> PersistedSettings {
                     cfg.quick_export_dir = Some(p);
                 }
             }
+            "quick_export_format" => {
+                cfg.quick_export_format = match val.trim() {
+                    "jpg" => QuickExportFormat::Jpg,
+                    "tiff" => QuickExportFormat::Tiff,
+                    _ => QuickExportFormat::Png,
+                };
+            }
             "export_scale" => {
                 if let Ok(v) = val.trim().parse::<u32>() {
                     cfg.export_scale = v.clamp(1, 64);
@@ -846,6 +862,25 @@ fn load_studio_settings() -> PersistedSettings {
             }
             "preview_full_res" => {
                 cfg.preview_full_res = val.trim() != "0";
+            }
+            "unsharp_radius" => {
+                if let Ok(v) = val.trim().parse::<f32>() {
+                    if v.is_finite() {
+                        cfg.unsharp_radius = v.clamp(0.5, 5.0);
+                    }
+                }
+            }
+            "unsharp_percent" => {
+                if let Ok(v) = val.trim().parse::<f32>() {
+                    if v.is_finite() {
+                        cfg.unsharp_percent = v.clamp(10.0, 300.0);
+                    }
+                }
+            }
+            "unsharp_threshold" => {
+                if let Ok(v) = val.trim().parse::<u8>() {
+                    cfg.unsharp_threshold = v.min(20);
+                }
             }
             "cmyk_paper" => {
                 if let Ok(cols) = parse_palette_hex(val.trim()) {
@@ -912,6 +947,14 @@ fn save_studio_settings(app: &StudioApp) {
             dir_p.display().to_string().replace(['\r', '\n'], "")
         ));
     }
+    lines.push(format!(
+        "quick_export_format={}",
+        match app.quick_export_format {
+            QuickExportFormat::Png => "png",
+            QuickExportFormat::Jpg => "jpg",
+            QuickExportFormat::Tiff => "tiff",
+        }
+    ));
     lines.push(format!("export_scale={}", app.export_scale));
     lines.push(format!("jpeg_quality={}", app.jpeg_quality));
     lines.push(format!(
@@ -952,6 +995,9 @@ fn save_studio_settings(app: &StudioApp) {
         "preview_full_res={}",
         if app.preview_full_res { "1" } else { "0" }
     ));
+    lines.push(format!("unsharp_radius={:.2}", app.unsharp_radius));
+    lines.push(format!("unsharp_percent={:.0}", app.unsharp_percent));
+    lines.push(format!("unsharp_threshold={}", app.unsharp_threshold));
     lines.push(format!(
         "cmyk_paper={:02x}{:02x}{:02x}",
         app.cmyk_options.paper_color[0],
@@ -1845,6 +1891,10 @@ enum BatchFormat {
     AiHdPng,
     AiHdTiff,
     AiHdTiffCmyk,
+    QuickSharpenPng,
+    QuickSharpenJpg,
+    QuickSharpenTiff,
+    QuickSharpenTiffCmyk,
 }
 
 impl BatchFormat {
@@ -1859,6 +1909,10 @@ impl BatchFormat {
             Self::AiHdPng => "Super-Resolução IA (PNG)",
             Self::AiHdTiff => "Super-Resolução IA (TIFF RGB)",
             Self::AiHdTiffCmyk => "Super-Resolução IA (TIFF CMYK ICC)",
+            Self::QuickSharpenPng => "Nitidez Rápida 1x (PNG)",
+            Self::QuickSharpenJpg => "Nitidez Rápida 1x (JPEG)",
+            Self::QuickSharpenTiff => "Nitidez Rápida 1x (TIFF RGB)",
+            Self::QuickSharpenTiffCmyk => "Nitidez Rápida 1x (TIFF CMYK ICC)",
         }
     }
 }
@@ -1938,6 +1992,13 @@ struct RenderResponse {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickExportFormat {
+    Png,
+    Jpg,
+    Tiff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExportTarget {
     PixelVector,
     AiPhoto,
@@ -1954,6 +2015,9 @@ enum ExportKind {
     AiPng,
     AiTiff,
     AiJpg,
+    DirectPng,
+    DirectTiff,
+    DirectJpg,
 }
 
 #[derive(Debug, Clone)]
@@ -1998,6 +2062,7 @@ struct StudioApp {
     jpeg_quality: u8,
     export_target: ExportTarget,
     quick_export_dir: Option<PathBuf>,
+    quick_export_format: QuickExportFormat,
     export_history: Vec<ExportHistoryItem>,
 
     view_mode: ViewMode,
@@ -2081,6 +2146,9 @@ struct StudioApp {
     ai_backend: AiBackend,
     ai_model_scales: HashMap<String, Option<u32>>,
     ai_tone: AiToneParams,
+    unsharp_radius: f32,
+    unsharp_percent: f32,
+    unsharp_threshold: u8,
     ai_chain_mode: bool,
     ai_passes: u32,
     use_ai_for_pixel: bool,
@@ -2273,6 +2341,7 @@ impl StudioApp {
             jpeg_quality: saved.jpeg_quality,
             export_target: ExportTarget::PixelVector,
             quick_export_dir: saved.quick_export_dir,
+            quick_export_format: saved.quick_export_format,
             export_history: Vec::new(),
 
             view_mode: ViewMode::SplitCompare,
@@ -2351,6 +2420,9 @@ impl StudioApp {
             ai_backend: saved.ai_backend,
             ai_model_scales: saved.ai_model_scales,
             ai_tone: AiToneParams::default(),
+            unsharp_radius: saved.unsharp_radius,
+            unsharp_percent: saved.unsharp_percent,
+            unsharp_threshold: saved.unsharp_threshold,
             ai_chain_mode: false,
             ai_passes: 0,
             use_ai_for_pixel: true,
@@ -3839,6 +3911,75 @@ impl StudioApp {
         });
     }
 
+    fn start_quick_unsharp(&mut self, ctx: &egui::Context) {
+        if self.ai_in_progress {
+            return;
+        }
+        self.sync_recolor_full();
+        let Some(orig_src) = self.raw_original.clone() else {
+            return;
+        };
+        let chain_src = if self.ai_chain_mode {
+            self.current_ai_render_source()
+        } else {
+            None
+        };
+        let chained = chain_src.is_some();
+
+        self.ai_cancel_flag = None;
+        self.ai_in_progress = true;
+        self.ai_progress = (0, 1);
+        self.error_message = None;
+        self.export_toast = None;
+
+        let params = UnsharpMaskParams {
+            radius: self.unsharp_radius,
+            percent: self.unsharp_percent,
+            threshold: self.unsharp_threshold,
+        };
+        let tx = self.ai_tx.clone();
+        let ctx_clone = ctx.clone();
+        let ai_preview_cap = self.preview_max_side(1200);
+        let ai_preview_filter = self.preview_filter();
+
+        std::thread::spawn(move || {
+            let msg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let start = Instant::now();
+                let input_img = if let Some(cs) = chain_src {
+                    let mut cache = None;
+                    cs.resolve(&mut cache)
+                } else {
+                    orig_src.clone()
+                };
+                let sharp_rgba = unsharp_mask_rgba(&input_img.to_rgba8(), params);
+                let ai_prev = resize_max_side(&sharp_rgba, ai_preview_cap, ai_preview_filter);
+                let base_prev = image::imageops::resize(
+                    &orig_src.to_rgba8(),
+                    ai_prev.width().max(1),
+                    ai_prev.height().max(1),
+                    FilterType::CatmullRom,
+                );
+                AiWorkerMsg::Done(Ok(AiReadyData {
+                    model_name: "Nitidez Rápida 1x".to_string(),
+                    ai_full: Arc::new(sharp_rgba),
+                    ai_prev: Arc::new(ai_prev),
+                    base_prev: Arc::new(base_prev),
+                    scale_factor: 1,
+                    backend: "CPU Nativo",
+                    elapsed_ms: start.elapsed().as_millis(),
+                    chained,
+                }))
+            }))
+            .unwrap_or_else(|_| {
+                AiWorkerMsg::Done(Err(
+                    "Falha inesperada na nitidez rápida (recuperada sem travar o Studio).".to_string(),
+                ))
+            });
+            let _ = tx.send(msg);
+            ctx_clone.request_repaint();
+        });
+    }
+
     fn start_model_download(&mut self, ctx: &egui::Context, model: CuratedOnnxModel) {
         if self.model_dl_in_progress.is_some() {
             return;
@@ -3898,6 +4039,11 @@ impl StudioApp {
         let ai_overlap = self.ai_overlap;
         let ai_backend = self.ai_backend;
         let ai_tone = self.ai_tone;
+        let unsharp_params = UnsharpMaskParams {
+            radius: self.unsharp_radius,
+            percent: self.unsharp_percent,
+            threshold: self.unsharp_threshold,
+        };
         let tx = self.batch_tx.clone();
         let ctx_clone = ctx.clone();
 
@@ -3937,7 +4083,9 @@ impl StudioApp {
                     };
 
                     match fmt {
-                        BatchFormat::AiHdPng | BatchFormat::AiHdTiff | BatchFormat::AiHdTiffCmyk => {
+                        BatchFormat::AiHdPng
+                        | BatchFormat::AiHdTiff
+                        | BatchFormat::AiHdTiffCmyk => {
                             let model = ai_model_path.as_ref().unwrap();
                             match upscale_image_onnx_with_cancel(
                                 &img,
@@ -3993,6 +4141,35 @@ impl StudioApp {
                                 }
                             }
                         }
+                        BatchFormat::QuickSharpenPng
+                        | BatchFormat::QuickSharpenJpg
+                        | BatchFormat::QuickSharpenTiff
+                        | BatchFormat::QuickSharpenTiffCmyk => {
+                            let sharp_rgba = unsharp_mask_rgba(&img.to_rgba8(), unsharp_params);
+                            let (ext, suffix) = match fmt {
+                                BatchFormat::QuickSharpenJpg => ("jpg", "_nitida"),
+                                BatchFormat::QuickSharpenTiff => ("tif", "_nitida"),
+                                BatchFormat::QuickSharpenTiffCmyk => ("tif", "_nitida_cmyk"),
+                                _ => ("png", "_nitida"),
+                            };
+                            let dest = out_dir.join(format!("{}{}.{}", stem, suffix, ext));
+                            let dyn_sharp = DynamicImage::ImageRgba8(sharp_rgba);
+                            let save_res = match fmt {
+                                BatchFormat::QuickSharpenJpg => {
+                                    save_jpeg_file(&dyn_sharp, &dest, jpeg_quality)
+                                }
+                                BatchFormat::QuickSharpenTiffCmyk => {
+                                    save_cmyk_tiff_file(&dyn_sharp, &dest, &cmyk_options)
+                                }
+                                _ => dyn_sharp.save(&dest).map_err(|e| e.to_string()),
+                            };
+                            if save_res.is_ok() {
+                                ok_count += 1;
+                                last_out = Some(dest);
+                            } else {
+                                err_count += 1;
+                            }
+                        }
                         BatchFormat::PixelPng
                         | BatchFormat::PixelTiff
                         | BatchFormat::PixelTiffCmyk
@@ -4020,7 +4197,11 @@ impl StudioApp {
                                 }
                                 BatchFormat::AiHdPng
                                 | BatchFormat::AiHdTiff
-                                | BatchFormat::AiHdTiffCmyk => unreachable!(),
+                                | BatchFormat::AiHdTiffCmyk
+                                | BatchFormat::QuickSharpenPng
+                                | BatchFormat::QuickSharpenJpg
+                                | BatchFormat::QuickSharpenTiff
+                                | BatchFormat::QuickSharpenTiffCmyk => unreachable!(),
                             };
                             let dest = out_dir.join(format!("{}{}.{}", stem, suffix, ext));
                             let toast = execute_export(
@@ -4199,6 +4380,9 @@ impl StudioApp {
                                 primary_path: None,
                             });
                             self.active_tab = StudioTab::Ai;
+                            if backend == "CPU Nativo" {
+                                self.export_target = ExportTarget::AiPhoto;
+                            }
                             self.view_mode = ViewMode::SplitCompare;
                             self.refresh_ai_preview_texture(ctx);
                             self.record_history_step(Some(ver_label));
@@ -4470,6 +4654,12 @@ impl StudioApp {
                     }
                 }
             }
+            ExportKind::DirectPng | ExportKind::DirectTiff | ExportKind::DirectJpg => {
+                match self.raw_original.clone() {
+                    Some(img) => RenderSource::Ready(img),
+                    None => return,
+                }
+            }
             _ => match self.current_pixel_render_source() {
                 Some(src) => src,
                 None => return,
@@ -4477,7 +4667,7 @@ impl StudioApp {
         };
 
         let is_cmyk_tiff = self.color_space_mode == ColorSpaceMode::Cmyk
-            && matches!(kind, ExportKind::Tiff | ExportKind::AiTiff);
+            && matches!(kind, ExportKind::Tiff | ExportKind::AiTiff | ExportKind::DirectTiff);
         let (ext, filter_name, filter_exts, suffix): (&str, &str, &[&str], &str) = match kind {
             ExportKind::Png => ("png", "PNG Image", &["png"], "_pixel"),
             ExportKind::Tiff => (
@@ -4506,6 +4696,18 @@ impl StudioApp {
                 if is_cmyk_tiff { "_ia_hd_cmyk" } else { "_ia_hd" },
             ),
             ExportKind::AiJpg => ("jpg", "JPEG HD (IA)", &["jpg", "jpeg"], "_ia_hd"),
+            ExportKind::DirectPng => ("png", "PNG Image", &["png"], "_editado"),
+            ExportKind::DirectTiff => (
+                "tif",
+                if is_cmyk_tiff {
+                    "TIFF CMYK (Impressão ICC)"
+                } else {
+                    "TIFF Image"
+                },
+                &["tif", "tiff"],
+                if is_cmyk_tiff { "_editado_cmyk" } else { "_editado" },
+            ),
+            ExportKind::DirectJpg => ("jpg", "JPEG Image", &["jpg", "jpeg"], "_editado"),
         };
 
         let stem = self
@@ -4526,6 +4728,12 @@ impl StudioApp {
             else {
                 return;
             };
+            if self.quick_export_dir.is_none() {
+                if let Some(parent) = path.parent() {
+                    self.quick_export_dir = Some(parent.to_path_buf());
+                    save_studio_settings(self);
+                }
+            }
             path
         };
 
@@ -4541,6 +4749,10 @@ impl StudioApp {
             ExportKind::AiTiff if is_cmyk_tiff => "Salvando Foto IA (TIFF CMYK ICC)...",
             ExportKind::AiTiff => "Salvando Foto IA (TIFF)...",
             ExportKind::AiJpg => "Salvando Foto IA (JPEG)...",
+            ExportKind::DirectPng => "Salvando PNG...",
+            ExportKind::DirectTiff if is_cmyk_tiff => "Salvando TIFF CMYK (ICC)...",
+            ExportKind::DirectTiff => "Salvando TIFF...",
+            ExportKind::DirectJpg => "Salvando JPEG...",
         };
         self.export_in_progress = Some(label.to_string());
         self.export_toast = None;
@@ -4958,16 +5170,26 @@ impl eframe::App for StudioApp {
                 });
                 ui.separator();
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    match self.active_tab {
-                        StudioTab::Pattern => self.render_pattern_tab(ui, ctx),
-                        StudioTab::Recolor => self.render_recolor_tab(ui, ctx),
-                        StudioTab::Ai => self.render_ai_tab(ui, ctx),
-                        StudioTab::Pixel => self.render_pixel_tab(ui, ctx),
-                        StudioTab::Vector => self.render_vector_tab(ui, ctx),
-                        StudioTab::Export => self.render_export_tab(ui, ctx),
-                    }
-                });
+                egui::TopBottomPanel::bottom("controls_quick_export_footer")
+                    .frame(egui::Frame::none())
+                    .show_inside(ui, |ui| {
+                        self.render_quick_export_footer(ui, ctx);
+                    });
+
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show_inside(ui, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            match self.active_tab {
+                                StudioTab::Pattern => self.render_pattern_tab(ui, ctx),
+                                StudioTab::Recolor => self.render_recolor_tab(ui, ctx),
+                                StudioTab::Ai => self.render_ai_tab(ui, ctx),
+                                StudioTab::Pixel => self.render_pixel_tab(ui, ctx),
+                                StudioTab::Vector => self.render_vector_tab(ui, ctx),
+                                StudioTab::Export => self.render_export_tab(ui, ctx),
+                            }
+                        });
+                    });
             });
 
         // Main preview area
@@ -7184,6 +7406,66 @@ impl StudioApp {
         }
 
         ui.add_space(ui_theme::SPACE_SM);
+        ui_theme::card_frame(ui).show(ui, |ui| {
+            ui.label(egui::RichText::new("⚡ Nitidez Rápida Nativa (1x, sem IA)").strong());
+            ui.label(
+                egui::RichText::new(
+                    "Filtro UnsharpMask paralelo direto em Rust: leva poucos segundos mesmo em 8K, mantendo o tamanho original.",
+                )
+                .small()
+                .color(ui_theme::text_muted(ui)),
+            );
+            let mut unsharp_changed = false;
+            unsharp_changed |= ui
+                .add(
+                    egui::Slider::new(&mut self.unsharp_radius, 0.5..=5.0)
+                        .step_by(0.1)
+                        .text("Raio (px)"),
+                )
+                .changed();
+            unsharp_changed |= ui
+                .add(
+                    egui::Slider::new(&mut self.unsharp_percent, 10.0..=300.0)
+                        .step_by(5.0)
+                        .suffix("%")
+                        .text("Força"),
+                )
+                .changed();
+            let mut thresh_u32 = self.unsharp_threshold as u32;
+            if ui
+                .add(egui::Slider::new(&mut thresh_u32, 0..=20).text("Limiar"))
+                .changed()
+            {
+                self.unsharp_threshold = thresh_u32 as u8;
+                unsharp_changed = true;
+            }
+            if unsharp_changed {
+                save_studio_settings(self);
+            }
+            let can_quick = self.raw_original.is_some() && !self.ai_in_progress;
+            let quick_label = if self.ai_chain_mode && self.ai_raw_full.is_some() {
+                "⚡ Aplicar Nitidez Rápida sobre IA Atual (1x)"
+            } else {
+                "⚡ Aplicar Nitidez Rápida (1x)"
+            };
+            if ui
+                .add_enabled(
+                    can_quick,
+                    egui::Button::new(
+                        egui::RichText::new(quick_label)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .min_size([ui.available_width(), 32.0].into())
+                    .fill(ui_theme::ACCENT_TEAL),
+                )
+                .clicked()
+            {
+                self.start_quick_unsharp(ctx);
+            }
+        });
+
+        ui.add_space(ui_theme::SPACE_SM);
         ui.label(egui::RichText::new("Modelo ONNX").strong());
         if self.ai_models.is_empty() {
             ui.colored_label(
@@ -8409,19 +8691,35 @@ impl StudioApp {
     }
 
     fn save_vector_svg(&mut self) {
+        self.save_vector_svg_to(None);
+    }
+
+    fn save_vector_svg_to(&mut self, quick_dir: Option<PathBuf>) {
         let Some(res) = &self.vector_result else {
             return;
         };
         let stem = self.default_vector_stem();
-        let mut dialog = rfd::FileDialog::new()
-            .add_filter("SVG Vetorial", &["svg"])
-            .set_file_name(format!("{}_vetor.svg", stem));
-        if let Some(dir) = &self.quick_export_dir {
-            dialog = dialog.set_directory(dir);
-        }
-        if let Some(path) = dialog.save_file() {
+        let file_name = format!("{}_vetor.svg", stem);
+        let chosen_path = if let Some(dir) = quick_dir {
+            Some(dir.join(&file_name))
+        } else {
+            let mut dialog = rfd::FileDialog::new()
+                .add_filter("SVG Vetorial", &["svg"])
+                .set_file_name(&file_name);
+            if let Some(dir) = &self.quick_export_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            dialog.save_file()
+        };
+        if let Some(path) = chosen_path {
             match std::fs::write(&path, res.svg.as_bytes()) {
                 Ok(_) => {
+                    if self.quick_export_dir.is_none() {
+                        if let Some(parent) = path.parent() {
+                            self.quick_export_dir = Some(parent.to_path_buf());
+                            save_studio_settings(self);
+                        }
+                    }
                     self.status_message = format!("SVG salvo em {}", path.display());
                     self.export_toast = Some(ExportToast {
                         ok: true,
@@ -9204,6 +9502,13 @@ impl StudioApp {
                     {
                         self.start_export(ctx, ExportKind::AiPng, Some(dir.clone()));
                     }
+                    if ui
+                        .add_enabled(can_export, egui::Button::new("⚡ Salvar Foto IA JPEG"))
+                        .on_hover_text(quick_hint)
+                        .clicked()
+                    {
+                        self.start_export(ctx, ExportKind::AiJpg, Some(dir.clone()));
+                    }
                     let quick_ai_tiff_lbl = if tiff_is_cmyk {
                         "⚡ Salvar Foto IA TIFF CMYK"
                     } else {
@@ -9268,6 +9573,10 @@ impl StudioApp {
                             BatchFormat::AiHdPng,
                             BatchFormat::AiHdTiff,
                             BatchFormat::AiHdTiffCmyk,
+                            BatchFormat::QuickSharpenPng,
+                            BatchFormat::QuickSharpenJpg,
+                            BatchFormat::QuickSharpenTiff,
+                            BatchFormat::QuickSharpenTiffCmyk,
                         ] {
                             ui.selectable_value(&mut self.batch_format, fmt, fmt.label());
                         }
@@ -9309,6 +9618,146 @@ impl StudioApp {
                 });
             }
         }
+    }
+
+    fn render_quick_export_footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let is_vector_mode = self.active_tab == StudioTab::Vector && self.vector_result.is_some();
+        let is_ai_mode = self.ai_raw_full.is_some()
+            && (self.active_tab == StudioTab::Ai
+                || (self.active_tab != StudioTab::Pixel && self.export_target == ExportTarget::AiPhoto));
+        let is_pixel_mode = !is_vector_mode
+            && !is_ai_mode
+            && (self.active_tab == StudioTab::Pixel
+                || (self.active_tab == StudioTab::Export && self.export_target == ExportTarget::PixelVector));
+
+        let can_export = if is_vector_mode {
+            self.vector_result.is_some() && !self.vector_in_progress && self.export_in_progress.is_none()
+        } else {
+            self.raw_original.is_some() && self.export_in_progress.is_none()
+        };
+
+        let target_tag = if is_vector_mode {
+            "Vetor"
+        } else if is_ai_mode {
+            "Foto IA / 1x"
+        } else if is_pixel_mode {
+            "Pixel"
+        } else {
+            "Foto"
+        };
+
+        let fmt_tag = if is_vector_mode {
+            "SVG"
+        } else {
+            match self.quick_export_format {
+                QuickExportFormat::Png => "PNG",
+                QuickExportFormat::Jpg => "JPG",
+                QuickExportFormat::Tiff if self.color_space_mode == ColorSpaceMode::Cmyk => "TIFF CMYK",
+                QuickExportFormat::Tiff => "TIFF",
+            }
+        };
+
+        ui.separator();
+        ui_theme::sub_bar_frame(ui).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if !is_vector_mode {
+                    let mut fmt_changed = false;
+                    fmt_changed |= ui
+                        .selectable_value(&mut self.quick_export_format, QuickExportFormat::Png, "PNG")
+                        .changed();
+                    fmt_changed |= ui
+                        .selectable_value(&mut self.quick_export_format, QuickExportFormat::Jpg, "JPG")
+                        .changed();
+                    let tiff_lbl = if self.color_space_mode == ColorSpaceMode::Cmyk {
+                        "TIFF CMYK"
+                    } else {
+                        "TIFF"
+                    };
+                    fmt_changed |= ui
+                        .selectable_value(&mut self.quick_export_format, QuickExportFormat::Tiff, tiff_lbl)
+                        .changed();
+                    if fmt_changed {
+                        save_studio_settings(self);
+                    }
+                } else {
+                    ui.label(egui::RichText::new("SVG Vetor").small().strong());
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let folder_name = self
+                        .quick_export_dir
+                        .as_ref()
+                        .and_then(|p| p.file_name().or_else(|| p.as_os_str().into()))
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Escolher pasta");
+                    let folder_tooltip = match &self.quick_export_dir {
+                        Some(dir) => format!(
+                            "Pasta rápida: {}\nClique para alterar onde o Exportar Rápido salva",
+                            dir.display()
+                        ),
+                        None => "Escolher pasta para salvar direto em 1 clique".to_string(),
+                    };
+                    if ui
+                        .small_button(format!("📁 {}", folder_name))
+                        .on_hover_text(folder_tooltip)
+                        .clicked()
+                    {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.quick_export_dir = Some(dir);
+                            save_studio_settings(self);
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(ui_theme::SPACE_XS);
+            let btn_label = format!("⚡ Exportar Rápido ({} • {})", target_tag, fmt_tag);
+            let btn_tooltip = match &self.quick_export_dir {
+                Some(dir) => format!("Salva direto em {}", dir.display()),
+                None => "Salva escolhendo a pasta de destino".to_string(),
+            };
+            if ui
+                .add_enabled(
+                    can_export,
+                    egui::Button::new(
+                        egui::RichText::new(btn_label)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .min_size([ui.available_width(), 34.0].into())
+                    .fill(ui_theme::ACCENT_GREEN)
+                    .rounding(ui_theme::RADIUS_MD),
+                )
+                .on_hover_text(btn_tooltip)
+                .clicked()
+            {
+                let quick_dir = self.quick_export_dir.clone();
+                if is_vector_mode {
+                    self.save_vector_svg_to(quick_dir);
+                } else {
+                    let kind = if is_ai_mode {
+                        match self.quick_export_format {
+                            QuickExportFormat::Png => ExportKind::AiPng,
+                            QuickExportFormat::Jpg => ExportKind::AiJpg,
+                            QuickExportFormat::Tiff => ExportKind::AiTiff,
+                        }
+                    } else if is_pixel_mode {
+                        match self.quick_export_format {
+                            QuickExportFormat::Png => ExportKind::Png,
+                            QuickExportFormat::Jpg => ExportKind::Jpg,
+                            QuickExportFormat::Tiff => ExportKind::Tiff,
+                        }
+                    } else {
+                        match self.quick_export_format {
+                            QuickExportFormat::Png => ExportKind::DirectPng,
+                            QuickExportFormat::Jpg => ExportKind::DirectJpg,
+                            QuickExportFormat::Tiff => ExportKind::DirectTiff,
+                        }
+                    };
+                    self.start_export(ctx, kind, quick_dir);
+                }
+            }
+        });
     }
 }
 
@@ -9733,8 +10182,13 @@ fn execute_export(
 ) -> ExportToast {
     let (rx, ry) = (tile_repeat.0.max(1), tile_repeat.1.max(1));
     match kind {
-        ExportKind::AiPng | ExportKind::AiTiff => {
-            let is_tiff = matches!(kind, ExportKind::AiTiff);
+        ExportKind::AiPng | ExportKind::AiTiff | ExportKind::DirectPng | ExportKind::DirectTiff => {
+            let is_tiff = matches!(kind, ExportKind::AiTiff | ExportKind::DirectTiff);
+            let title_prefix = if matches!(kind, ExportKind::DirectPng | ExportKind::DirectTiff) {
+                "Imagem"
+            } else {
+                "Foto IA"
+            };
             let fmt_tag = if is_tiff && color_space == ColorSpaceMode::Cmyk {
                 "TIFF CMYK"
             } else if is_tiff {
@@ -9765,7 +10219,12 @@ fn execute_export(
                     };
                     ExportToast {
                         ok: true,
-                        title: format!("Foto IA {} salva ({} ms)", fmt_tag, start.elapsed().as_millis()),
+                        title: format!(
+                            "{} {} salva ({} ms)",
+                            title_prefix,
+                            fmt_tag,
+                            start.elapsed().as_millis()
+                        ),
                         detail: format!(
                             "{}x{} px • {} KB{}\n{}",
                             w,
@@ -9779,13 +10238,18 @@ fn execute_export(
                 }
                 Err(e) => ExportToast {
                     ok: false,
-                    title: format!("Erro ao salvar {} IA", fmt_tag),
+                    title: format!("Erro ao salvar {} ({})", title_prefix, fmt_tag),
                     detail: e,
                     primary_path: None,
                 },
             }
         }
-        ExportKind::AiJpg => {
+        ExportKind::AiJpg | ExportKind::DirectJpg => {
+            let title_prefix = if matches!(kind, ExportKind::DirectJpg) {
+                "Imagem"
+            } else {
+                "Foto IA"
+            };
             let repeated = if rx > 1 || ry > 1 {
                 DynamicImage::ImageRgba8(tile_rgba(&source.to_rgba8(), rx, ry))
             } else {
@@ -9799,7 +10263,7 @@ fn execute_export(
                         .unwrap_or(0);
                     ExportToast {
                         ok: true,
-                        title: format!("Foto IA JPEG salva ({} ms)", start.elapsed().as_millis()),
+                        title: format!("{} JPEG salva ({} ms)", title_prefix, start.elapsed().as_millis()),
                         detail: format!(
                             "{}x{} px • {} KB (Q={}%)\n{}",
                             w,
@@ -9813,7 +10277,7 @@ fn execute_export(
                 }
                 Err(e) => ExportToast {
                     ok: false,
-                    title: "Erro ao salvar JPEG IA".to_string(),
+                    title: format!("Erro ao salvar {} JPEG", title_prefix),
                     detail: e,
                     primary_path: None,
                 },
@@ -10080,7 +10544,12 @@ fn execute_export(
                         primary_path: Some(base_png),
                     }
                 }
-                ExportKind::AiPng | ExportKind::AiTiff | ExportKind::AiJpg => unreachable!(),
+                ExportKind::AiPng
+                | ExportKind::AiTiff
+                | ExportKind::AiJpg
+                | ExportKind::DirectPng
+                | ExportKind::DirectTiff
+                | ExportKind::DirectJpg => unreachable!(),
             }
         }
     }
